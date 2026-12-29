@@ -6,6 +6,9 @@ pub const heap = @import("std/heap.zig");
 pub const mem = @import("std/mem.zig");
 pub const array_list = @import("std/array_list.zig");
 pub const fs = @import("std/fs.zig");
+pub const math = @import("std/math.zig");
+pub const sort = @import("std/sort.zig");
+pub const hash = @import("std/hash.zig");
 
 pub const TestError = error{
     TestUnexpectedResult,

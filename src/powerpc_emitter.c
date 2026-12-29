@@ -3046,6 +3046,48 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
                 decl->data.variable.initializer->kind == EXPR_INTEGER_LITERAL) {
                 init_val = (int32_t_c89)decl->data.variable.initializer->data.integer_literal.value_lo;
             }
+            if (decl->resolved_symbol->type->kind == SEM_TYPE_FLOAT &&
+                decl->data.variable.initializer != NULL &&
+                decl->data.variable.initializer->kind == EXPR_FLOAT_LITERAL) {
+                uint32_t_c89 endian_probe = 1U;
+                bool_c89 host_le = (*((unsigned char *)&endian_probe) == 1U) ? BOOL_TRUE : BOOL_FALSE;
+                if (sz == 4U) {
+                    float fval = (float)decl->data.variable.initializer->data.float_literal.value;
+                    uint32_t_c89 bits = 0U;
+                    memcpy(&bits, &fval, 4U);
+                    fprintf(emitter->output, "    .align 2\n");
+                    if (decl->linkage == LINKAGE_EXPORT) {
+                        fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
+                        fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
+                    } else {
+                        fprintf(emitter->output, "g_%.*s:\n", (int)ename.length, ename.data);
+                    }
+                    fprintf(emitter->output, "    .long 0x%08lx\n", (unsigned long)bits);
+                } else {
+                    double dval = decl->data.variable.initializer->data.float_literal.value;
+                    uint32_t_c89 words[2];
+                    uint32_t_c89 hi_w;
+                    uint32_t_c89 lo_w;
+                    memcpy(words, &dval, 8U);
+                    if (host_le) {
+                        hi_w = words[1];
+                        lo_w = words[0];
+                    } else {
+                        hi_w = words[0];
+                        lo_w = words[1];
+                    }
+                    fprintf(emitter->output, "    .align 3\n");
+                    if (decl->linkage == LINKAGE_EXPORT) {
+                        fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
+                        fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
+                    } else {
+                        fprintf(emitter->output, "g_%.*s:\n", (int)ename.length, ename.data);
+                    }
+                    fprintf(emitter->output, "    .long 0x%08lx, 0x%08lx\n",
+                            (unsigned long)hi_w, (unsigned long)lo_w);
+                }
+                continue;
+            }
             if (decl->linkage == LINKAGE_EXPORT) {
                 fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
                 fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
