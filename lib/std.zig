@@ -9,6 +9,8 @@ pub const fs = @import("std/fs.zig");
 pub const math = @import("std/math.zig");
 pub const sort = @import("std/sort.zig");
 pub const hash = @import("std/hash.zig");
+pub const hash_map = @import("std/hash_map.zig");
+pub const io = @import("std/io.zig");
 
 pub const TestError = error{
     TestUnexpectedResult,
