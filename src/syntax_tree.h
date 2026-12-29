@@ -370,7 +370,13 @@ struct Expression {
         } catch_expr;
         struct {
             Expression *condition;
+            bool_c89 has_capture;
+            StringSlice capture_name;
+            SymbolEntry *capture_symbol;
             Expression *then_expr;
+            bool_c89 has_else_capture;
+            StringSlice else_capture_name;
+            SymbolEntry *else_capture_symbol;
             Expression *else_expr;
         } if_expr;
         struct {

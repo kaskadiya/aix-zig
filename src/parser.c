@@ -1336,8 +1336,22 @@ static Expression *parse_primary_expression(Parser *parser) {
         expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'if'");
         expr->data.if_expr.condition = parse_expression(parser);
         expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after if condition");
+        if (match_token(parser, TOKEN_PIPE)) {
+            Token cap = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected capture identifier after '|'");
+            expect_token(parser, TOKEN_PIPE, "expected '|' after capture identifier");
+            expr->data.if_expr.has_capture = BOOL_TRUE;
+            expr->data.if_expr.capture_name = cap.lexeme;
+        }
         expr->data.if_expr.then_expr = parse_expression(parser);
         expect_token(parser, TOKEN_KEYWORD_ELSE, "expected 'else' in if expression");
+        if (match_token(parser, TOKEN_PIPE)) {
+            Token ecap = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected else capture identifier after '|'");
+            expect_token(parser, TOKEN_PIPE, "expected '|' after else capture identifier");
+            expr->data.if_expr.has_else_capture = BOOL_TRUE;
+            expr->data.if_expr.else_capture_name = ecap.lexeme;
+        }
         expr->data.if_expr.else_expr = parse_expression(parser);
         return expr;
     }
@@ -2321,6 +2335,31 @@ static Declaration *parse_function_declaration(Parser *parser,
     return decl;
 }
 
+static bool_c89 is_qualified_error_merge_start(const Parser *parser) {
+    Lexer saved_lexer;
+    Token t;
+
+    if (parser->current.kind != TOKEN_IDENTIFIER) {
+        return BOOL_FALSE;
+    }
+    saved_lexer = *parser->lexer;
+    t = lexer_next_token(&saved_lexer);
+    if (t.kind == TOKEN_PIPE_PIPE) {
+        return BOOL_TRUE;
+    }
+    while (t.kind == TOKEN_PERIOD) {
+        t = lexer_next_token(&saved_lexer);
+        if (t.kind != TOKEN_IDENTIFIER) {
+            return BOOL_FALSE;
+        }
+        t = lexer_next_token(&saved_lexer);
+        if (t.kind == TOKEN_PIPE_PIPE) {
+            return BOOL_TRUE;
+        }
+    }
+    return BOOL_FALSE;
+}
+
 static bool_c89 is_type_definition_start(const Parser *parser) {
     return check_token(parser, TOKEN_KEYWORD_STRUCT) ||
            check_token(parser, TOKEN_KEYWORD_UNION) ||
@@ -2330,8 +2369,7 @@ static bool_c89 is_type_definition_start(const Parser *parser) {
            (check_token(parser, TOKEN_BUILTIN_IDENTIFIER) &&
             (string_slice_equals_cstr(parser->current.lexeme, "@Type") ||
              string_slice_equals_cstr(parser->current.lexeme, "@Vector"))) ||
-           (check_token(parser, TOKEN_IDENTIFIER) &&
-            peek_next_token((Parser *)parser).kind == TOKEN_PIPE_PIPE) ||
+           is_qualified_error_merge_start(parser) ||
            (check_token(parser, TOKEN_KEYWORD_EXTERN) &&
             (peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_STRUCT ||
              peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_UNION)) ||

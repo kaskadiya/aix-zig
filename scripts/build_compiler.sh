@@ -32,7 +32,18 @@ if [ "$INCREMENTAL" -eq 1 ]; then
                src/powerpc_optimizer.c src/driver.c; do
         base=`basename "$src" .c`
         obj="build/obj/$base.o"
+        need_build=0
         if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
+            need_build=1
+        else
+            for hdr in src/*.h; do
+                if [ "$hdr" -nt "$obj" ]; then
+                    need_build=1
+                    break
+                fi
+            done
+        fi
+        if [ "$need_build" -eq 1 ]; then
             echo "Compiling $src ..."
             "$CC" $STD_FLAGS $CFLAGS -Isrc -c "$src" -o "$obj"
         fi

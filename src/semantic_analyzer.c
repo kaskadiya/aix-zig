@@ -1103,7 +1103,10 @@ static SemanticType *load_imported_module(SemanticAnalyzer *analyzer,
             sym = define_symbol(analyzer, SYMBOL_GLOBAL_VARIABLE, decl->name, vtype,
                                 decl->data.variable.is_const, decl->is_public, decl->linkage, decl->location);
             sym->emitted_name = decl->emitted_name;
-            if (decl->data.variable.is_const && decl->data.variable.initializer != NULL) {
+            if (decl->data.variable.is_const && decl->data.variable.initializer != NULL &&
+                ((vtype->kind == SEM_TYPE_INTEGER && vtype->data.integer.bit_width <= 32U) ||
+                 vtype->kind == SEM_TYPE_COMPTIME_INT ||
+                 vtype->kind == SEM_TYPE_BOOL)) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, decl->data.variable.initializer, &cval)) {
                     sym->has_const_int_value = BOOL_TRUE;
@@ -3190,12 +3193,47 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
         }
 
         case EXPR_IF: {
+            SemanticType *cond_t;
             SemanticType *tt;
             SemanticType *et;
-            (void)analyze_expression(analyzer, expr->data.if_expr.condition, analyzer->type_bool);
-            tt = analyze_expression(analyzer, expr->data.if_expr.then_expr, inner_expected);
-            et = analyze_expression(analyzer, expr->data.if_expr.else_expr,
-                                    (tt->kind != SEM_TYPE_COMPTIME_INT) ? tt : inner_expected);
+            cond_t = analyze_expression(analyzer, expr->data.if_expr.condition,
+                                        expr->data.if_expr.has_capture ? NULL : analyzer->type_bool);
+            if (expr->data.if_expr.has_capture) {
+                SemanticType *cap_t = cond_t;
+                if (cond_t->kind == SEM_TYPE_OPTIONAL) {
+                    cap_t = cond_t->data.optional_type.child_type;
+                } else if (cond_t->kind == SEM_TYPE_ERROR_UNION) {
+                    cap_t = cond_t->data.error_union.payload_type;
+                }
+                push_scope(analyzer);
+                if (!string_slice_equals_cstr(expr->data.if_expr.capture_name, "_")) {
+                    SymbolEntry *csym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE,
+                                                      expr->data.if_expr.capture_name, cap_t,
+                                                      BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, expr->location);
+                    csym->stack_offset = allocate_local_storage(analyzer, cap_t);
+                    expr->data.if_expr.capture_symbol = csym;
+                }
+                tt = analyze_expression(analyzer, expr->data.if_expr.then_expr, inner_expected);
+                pop_scope(analyzer);
+            } else {
+                tt = analyze_expression(analyzer, expr->data.if_expr.then_expr, inner_expected);
+            }
+            if (expr->data.if_expr.has_else_capture) {
+                push_scope(analyzer);
+                if (!string_slice_equals_cstr(expr->data.if_expr.else_capture_name, "_")) {
+                    SymbolEntry *esym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE,
+                                                      expr->data.if_expr.else_capture_name, analyzer->type_error_set,
+                                                      BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, expr->location);
+                    esym->stack_offset = allocate_local_storage(analyzer, analyzer->type_error_set);
+                    expr->data.if_expr.else_capture_symbol = esym;
+                }
+                et = analyze_expression(analyzer, expr->data.if_expr.else_expr,
+                                        (tt->kind != SEM_TYPE_COMPTIME_INT) ? tt : inner_expected);
+                pop_scope(analyzer);
+            } else {
+                et = analyze_expression(analyzer, expr->data.if_expr.else_expr,
+                                        (tt->kind != SEM_TYPE_COMPTIME_INT) ? tt : inner_expected);
+            }
             result = (tt->kind == SEM_TYPE_COMPTIME_INT) ? et : tt;
             break;
         }
@@ -3474,7 +3512,10 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
                 }
                 sym->stack_offset = allocate_local_storage_aligned(analyzer, declared_type, explicit_align);
             }
-            if (stmt->data.var_decl.is_const || stmt->data.var_decl.is_comptime) {
+            if ((stmt->data.var_decl.is_const || stmt->data.var_decl.is_comptime) &&
+                ((declared_type->kind == SEM_TYPE_INTEGER && declared_type->data.integer.bit_width <= 32U) ||
+                 declared_type->kind == SEM_TYPE_COMPTIME_INT ||
+                 declared_type->kind == SEM_TYPE_BOOL)) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, stmt->data.var_decl.initializer, &cval)) {
                     if (declared_type->kind == SEM_TYPE_INTEGER &&
@@ -3885,6 +3926,11 @@ static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl)
             psym->param_index = fpr_index;
             fpr_index += 1U;
             gpr_index += (ptype->data.float_type.bit_width == 64U) ? 2U : 1U;
+        } else if ((ptype->kind == SEM_TYPE_STRUCT ||
+                    ptype->kind == SEM_TYPE_UNION ||
+                    ptype->kind == SEM_TYPE_ARRAY) && ptype->size_bytes > 4U) {
+            psym->param_index = gpr_index;
+            gpr_index += (ptype->size_bytes + 3U) / 4U;
         } else if (ptype->kind == SEM_TYPE_SLICE ||
                    ptype->kind == SEM_TYPE_ERROR_UNION ||
                    (ptype->kind == SEM_TYPE_INTEGER && ptype->data.integer.bit_width == 64U) ||
@@ -4126,7 +4172,10 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
 
             sym = define_symbol(analyzer, SYMBOL_GLOBAL_VARIABLE, decl->name, vtype,
                                 decl->data.variable.is_const, decl->is_public, decl->linkage, decl->location);
-            if (decl->data.variable.is_const && decl->data.variable.initializer != NULL) {
+            if (decl->data.variable.is_const && decl->data.variable.initializer != NULL &&
+                ((vtype->kind == SEM_TYPE_INTEGER && vtype->data.integer.bit_width <= 32U) ||
+                 vtype->kind == SEM_TYPE_COMPTIME_INT ||
+                 vtype->kind == SEM_TYPE_BOOL)) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, decl->data.variable.initializer, &cval)) {
                     sym->has_const_int_value = BOOL_TRUE;
