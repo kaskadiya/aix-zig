@@ -132,10 +132,16 @@ static bool_c89 type_is_three_word(const SemanticType *type) {
     return type != NULL && type->kind == SEM_TYPE_ERROR_UNION && type->size_bytes == 12U;
 }
 
+static bool_c89 type_is_128_int(const SemanticType *type) {
+    return type != NULL && type->kind == SEM_TYPE_INTEGER && type->data.integer.bit_width > 64U;
+}
+
 static bool_c89 type_uses_sret(const SemanticType *type) {
     return type != NULL && (type->kind == SEM_TYPE_STRUCT ||
                             type->kind == SEM_TYPE_UNION ||
-                            type->kind == SEM_TYPE_ARRAY);
+                            type->kind == SEM_TYPE_ARRAY ||
+                            type->kind == SEM_TYPE_VECTOR ||
+                            type_is_128_int(type));
 }
 
 static bool_c89 type_is_signed_int(const SemanticType *type) {
@@ -383,7 +389,7 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
             bool_c89 has_bounds = BOOL_FALSE;
             int32_t_c89 len_slot = 0;
 
-            if (base_type != NULL && base_type->kind == SEM_TYPE_ARRAY) {
+            if (base_type != NULL && (base_type->kind == SEM_TYPE_ARRAY || base_type->kind == SEM_TYPE_VECTOR)) {
                 elem_size = base_type->data.array.element_type->size_bytes;
                 emit_lvalue_address(emitter, expr->data.index_access.base);
                 emit_push_r3(emitter);
@@ -502,7 +508,8 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
 
     if (init_expr->kind == EXPR_BUILTIN_CALL &&
         string_slice_equals_cstr(init_expr->data.builtin_call.builtin_name, "@splat") &&
-        target_type != NULL && target_type->kind == SEM_TYPE_ARRAY &&
+        target_type != NULL &&
+        (target_type->kind == SEM_TYPE_ARRAY || target_type->kind == SEM_TYPE_VECTOR) &&
         init_expr->data.builtin_call.first_arg != NULL) {
         SemanticType *elem_type = target_type->data.array.element_type;
         uint32_t_c89 idx;
@@ -536,7 +543,8 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
     }
 
     if (init_expr->kind == EXPR_ARRAY_INITIALIZER &&
-        target_type != NULL && target_type->kind == SEM_TYPE_ARRAY) {
+        target_type != NULL &&
+        (target_type->kind == SEM_TYPE_ARRAY || target_type->kind == SEM_TYPE_VECTOR)) {
         ExpressionListItem *item;
         uint32_t_c89 index = 0U;
         SemanticType *elem_type = target_type->data.array.element_type;
@@ -545,7 +553,8 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
             int32_t_c89 eoff = local_frame_offset + (int32_t_c89)(index * elem_type->size_bytes);
             if (elem_type->kind == SEM_TYPE_STRUCT ||
                 elem_type->kind == SEM_TYPE_UNION ||
-                elem_type->kind == SEM_TYPE_ARRAY) {
+                elem_type->kind == SEM_TYPE_ARRAY ||
+                elem_type->kind == SEM_TYPE_VECTOR) {
                 emit_initializer_into_addr(emitter, item->expression, eoff, elem_type);
             } else {
                 emit_expression_as_type(emitter, item->expression, elem_type);
@@ -556,10 +565,124 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         return;
     }
 
+    /* Element-wise vector binary ops stored directly into destination */
+    if (init_expr->kind == EXPR_BINARY &&
+        target_type != NULL && target_type->kind == SEM_TYPE_VECTOR) {
+        uint32_t_c89 len = target_type->data.array.length;
+        SemanticType *elem_t = target_type->data.array.element_type;
+        uint32_t_c89 esz = elem_t->size_bytes;
+        uint32_t_c89 i;
+        int32_t_c89 lslot = emitter->temp_base_offset + emitter->temp_depth * 4;
+        int32_t_c89 rslot;
+
+        emit_lvalue_address(emitter, init_expr->data.binary.left);
+        emit_push_r3(emitter);
+        rslot = emitter->temp_base_offset + emitter->temp_depth * 4;
+        emit_lvalue_address(emitter, init_expr->data.binary.right);
+        emit_push_r3(emitter);
+
+        for (i = 0U; i < len; i += 1U) {
+            int32_t_c89 disp = (int32_t_c89)(i * esz);
+            fprintf(emitter->output, "    lwz 11, %ld(31)\n", (long)lslot);
+            emit_load_from_addr_reg(emitter, 3, 11, disp, elem_t);
+            fprintf(emitter->output, "    lwz 12, %ld(31)\n", (long)rslot);
+            emit_load_from_addr_reg(emitter, 4, 12, disp, elem_t);
+            switch (init_expr->data.binary.op) {
+                case BINARY_ADD:
+                case BINARY_ADD_WRAP:      fprintf(emitter->output, "    add 3, 3, 4\n"); break;
+                case BINARY_SUBTRACT:
+                case BINARY_SUBTRACT_WRAP: fprintf(emitter->output, "    subf 3, 4, 3\n"); break;
+                case BINARY_MULTIPLY:
+                case BINARY_MULTIPLY_WRAP: fprintf(emitter->output, "    mullw 3, 3, 4\n"); break;
+                case BINARY_BITWISE_AND:   fprintf(emitter->output, "    and 3, 3, 4\n"); break;
+                case BINARY_BITWISE_OR:    fprintf(emitter->output, "    or 3, 3, 4\n"); break;
+                case BINARY_BITWISE_XOR:   fprintf(emitter->output, "    xor 3, 3, 4\n"); break;
+                default: break;
+            }
+            emit_store_to_addr_reg(emitter, 3, 31, local_frame_offset + disp, elem_t);
+        }
+        emitter->temp_depth -= 2;
+        return;
+    }
+
+    /* 128-bit integer initialization and binary arithmetic */
+    if (type_is_128_int(target_type)) {
+        if (init_expr->kind == EXPR_INTEGER_LITERAL) {
+            emit_load_immediate(emitter, 3, 0);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)local_frame_offset);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)(local_frame_offset + 4));
+            emit_load_immediate(emitter, 3, (int32_t_c89)init_expr->data.integer_literal.value_hi);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)(local_frame_offset + 8));
+            emit_load_immediate(emitter, 3, (int32_t_c89)init_expr->data.integer_literal.value_lo);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)(local_frame_offset + 12));
+            return;
+        }
+        if (init_expr->kind == EXPR_BINARY) {
+            int32_t_c89 lslot = emitter->temp_base_offset + emitter->temp_depth * 4;
+            int32_t_c89 rslot;
+            emit_lvalue_address(emitter, init_expr->data.binary.left);
+            emit_push_r3(emitter);
+            rslot = emitter->temp_base_offset + emitter->temp_depth * 4;
+            emit_lvalue_address(emitter, init_expr->data.binary.right);
+            emit_push_r3(emitter);
+
+            fprintf(emitter->output, "    lwz 11, %ld(31)\n", (long)lslot);
+            fprintf(emitter->output, "    lwz 12, %ld(31)\n", (long)rslot);
+            if (init_expr->data.binary.op == BINARY_ADD || init_expr->data.binary.op == BINARY_ADD_WRAP) {
+                fprintf(emitter->output, "    lwz 3, 12(11)\n    lwz 4, 12(12)\n    addc 5, 3, 4\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 12));
+                fprintf(emitter->output, "    lwz 3, 8(11)\n    lwz 4, 8(12)\n    adde 5, 3, 4\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 8));
+                fprintf(emitter->output, "    lwz 3, 4(11)\n    lwz 4, 4(12)\n    adde 5, 3, 4\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 4));
+                fprintf(emitter->output, "    lwz 3, 0(11)\n    lwz 4, 0(12)\n    adde 5, 3, 4\n    stw 5, %ld(31)\n", (long)local_frame_offset);
+            } else if (init_expr->data.binary.op == BINARY_SUBTRACT || init_expr->data.binary.op == BINARY_SUBTRACT_WRAP) {
+                fprintf(emitter->output, "    lwz 3, 12(11)\n    lwz 4, 12(12)\n    subfc 5, 4, 3\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 12));
+                fprintf(emitter->output, "    lwz 3, 8(11)\n    lwz 4, 8(12)\n    subfe 5, 4, 3\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 8));
+                fprintf(emitter->output, "    lwz 3, 4(11)\n    lwz 4, 4(12)\n    subfe 5, 4, 3\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 4));
+                fprintf(emitter->output, "    lwz 3, 0(11)\n    lwz 4, 0(12)\n    subfe 5, 4, 3\n    stw 5, %ld(31)\n", (long)local_frame_offset);
+            } else {
+                const char *bw = (init_expr->data.binary.op == BINARY_BITWISE_AND) ? "and" :
+                                 (init_expr->data.binary.op == BINARY_BITWISE_OR)  ? "or"  : "xor";
+                int w;
+                for (w = 0; w < 16; w += 4) {
+                    fprintf(emitter->output, "    lwz 3, %d(11)\n    lwz 4, %d(12)\n    %s 5, 3, 4\n    stw 5, %ld(31)\n",
+                            w, w, bw, (long)(local_frame_offset + w));
+                }
+            }
+            emitter->temp_depth -= 2;
+            return;
+        }
+        if (init_expr->resolved_type != NULL && !type_is_128_int(init_expr->resolved_type)) {
+            emit_expression(emitter, init_expr);
+            if (type_is_64_int(init_expr->resolved_type)) {
+                if (type_is_signed_int(init_expr->resolved_type)) {
+                    fprintf(emitter->output, "    srawi 5, 3, 31\n");
+                } else {
+                    fprintf(emitter->output, "    li 5, 0\n");
+                }
+                fprintf(emitter->output, "    stw 5, %ld(31)\n", (long)local_frame_offset);
+                fprintf(emitter->output, "    stw 5, %ld(31)\n", (long)(local_frame_offset + 4));
+                fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)(local_frame_offset + 8));
+                fprintf(emitter->output, "    stw 4, %ld(31)\n", (long)(local_frame_offset + 12));
+            } else {
+                if (type_is_signed_int(init_expr->resolved_type)) {
+                    fprintf(emitter->output, "    srawi 5, 3, 31\n");
+                } else {
+                    fprintf(emitter->output, "    li 5, 0\n");
+                }
+                fprintf(emitter->output, "    stw 5, %ld(31)\n", (long)local_frame_offset);
+                fprintf(emitter->output, "    stw 5, %ld(31)\n", (long)(local_frame_offset + 4));
+                fprintf(emitter->output, "    stw 5, %ld(31)\n", (long)(local_frame_offset + 8));
+                fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)(local_frame_offset + 12));
+            }
+            return;
+        }
+    }
+
     if (target_type != NULL &&
         (target_type->kind == SEM_TYPE_STRUCT ||
          target_type->kind == SEM_TYPE_UNION ||
-         target_type->kind == SEM_TYPE_ARRAY)) {
+         target_type->kind == SEM_TYPE_ARRAY ||
+         target_type->kind == SEM_TYPE_VECTOR ||
+         type_is_128_int(target_type))) {
         if (init_expr->kind == EXPR_CALL) {
             emitter->pending_call_sret_frame_offset = local_frame_offset;
             emit_expression(emitter, init_expr);
@@ -677,6 +800,20 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
             fprintf(emitter->output, "    srawi 3, 4, 31\n");
         } else {
             fprintf(emitter->output, "    li 3, 0\n");
+        }
+        return;
+    }
+
+    if (target_type != NULL && target_type->kind == SEM_TYPE_INTEGER &&
+        target_type->data.integer.bit_width <= 64U &&
+        expr->resolved_type != NULL && type_is_128_int(expr->resolved_type)) {
+        emit_lvalue_address(emitter, expr);
+        if (target_type->data.integer.bit_width == 64U) {
+            fprintf(emitter->output, "    mr 11, 3\n");
+            fprintf(emitter->output, "    lwz 3, 8(11)\n");
+            fprintf(emitter->output, "    lwz 4, 12(11)\n");
+        } else {
+            fprintf(emitter->output, "    lwz 3, 12(3)\n");
         }
         return;
     }
@@ -895,6 +1032,158 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
     if (expr->data.builtin_call.has_const_int_result) {
         emit_load_immediate(emitter, 3, expr->data.builtin_call.const_int_result);
         return;
+    }
+
+    if (string_slice_equals_cstr(name, "@clz") && arg1 != NULL) {
+        SemanticType *at = arg1->expression->resolved_type;
+        uint32_t_c89 bits = (at != NULL && at->kind == SEM_TYPE_INTEGER) ? at->data.integer.bit_width : 32U;
+        emit_expression(emitter, arg1->expression);
+        fprintf(emitter->output, "    cntlzw 3, 3\n");
+        if (bits < 32U) {
+            fprintf(emitter->output, "    addi 3, 3, %ld\n", (long)(-(int32_t_c89)(32U - bits)));
+        }
+        return;
+    }
+
+    if (string_slice_equals_cstr(name, "@ctz") && arg1 != NULL) {
+        SemanticType *at = arg1->expression->resolved_type;
+        uint32_t_c89 bits = (at != NULL && at->kind == SEM_TYPE_INTEGER) ? at->data.integer.bit_width : 32U;
+        uint32_t_c89 lbl_z = allocate_label(emitter);
+        uint32_t_c89 lbl_d = allocate_label(emitter);
+        emit_expression(emitter, arg1->expression);
+        fprintf(emitter->output, "    cmpwi 0, 3, 0\n");
+        fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_z);
+        fprintf(emitter->output, "    neg 4, 3\n");
+        fprintf(emitter->output, "    and 4, 3, 4\n");
+        fprintf(emitter->output, "    cntlzw 4, 4\n");
+        fprintf(emitter->output, "    subfic 3, 4, 31\n");
+        fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_d);
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_z);
+        emit_load_immediate(emitter, 3, (int32_t_c89)bits);
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_d);
+        return;
+    }
+
+    if (string_slice_equals_cstr(name, "@popCount") && arg1 != NULL) {
+        uint32_t_c89 lbl_lp = allocate_label(emitter);
+        uint32_t_c89 lbl_dn = allocate_label(emitter);
+        emit_expression(emitter, arg1->expression);
+        fprintf(emitter->output, "    li 4, 0\n");
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_lp);
+        fprintf(emitter->output, "    cmpwi 0, 3, 0\n");
+        fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_dn);
+        fprintf(emitter->output, "    addi 5, 3, -1\n");
+        fprintf(emitter->output, "    and 3, 3, 5\n");
+        fprintf(emitter->output, "    addi 4, 4, 1\n");
+        fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_lp);
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_dn);
+        fprintf(emitter->output, "    mr 3, 4\n");
+        return;
+    }
+
+    if (string_slice_equals_cstr(name, "@byteSwap") && arg1 != NULL) {
+        SemanticType *at = arg1->expression->resolved_type;
+        uint32_t_c89 bits = (at != NULL && at->kind == SEM_TYPE_INTEGER) ? at->data.integer.bit_width : 32U;
+        emit_expression(emitter, arg1->expression);
+        if (bits == 16U) {
+            fprintf(emitter->output, "    rlwinm 4, 3, 8, 16, 23\n");
+            fprintf(emitter->output, "    rlwinm 5, 3, 24, 24, 31\n");
+            fprintf(emitter->output, "    or 3, 4, 5\n");
+        } else if (bits == 32U) {
+            fprintf(emitter->output, "    rlwinm 4, 3, 8, 24, 31\n");
+            fprintf(emitter->output, "    rlwimi 4, 3, 24, 16, 23\n");
+            fprintf(emitter->output, "    rlwimi 4, 3, 24, 0, 7\n");
+            fprintf(emitter->output, "    rlwimi 4, 3, 8, 8, 15\n");
+            fprintf(emitter->output, "    mr 3, 4\n");
+        }
+        return;
+    }
+
+    if (string_slice_equals_cstr(name, "@abs") && arg1 != NULL) {
+        emit_expression(emitter, arg1->expression);
+        if (type_is_float(expr->resolved_type)) {
+            fprintf(emitter->output, "    fabs 1, 1\n");
+        } else {
+            fprintf(emitter->output, "    srawi 4, 3, 31\n");
+            fprintf(emitter->output, "    xor 3, 3, 4\n");
+            fprintf(emitter->output, "    subf 3, 4, 3\n");
+        }
+        return;
+    }
+
+    if ((string_slice_equals_cstr(name, "@min") || string_slice_equals_cstr(name, "@max")) &&
+        arg1 != NULL && arg2 != NULL) {
+        bool_c89 is_min = string_slice_equals_cstr(name, "@min");
+        uint32_t_c89 lbl_done = allocate_label(emitter);
+        if (type_is_float(expr->resolved_type)) {
+            emit_expression(emitter, arg1->expression);
+            emit_push_f1(emitter);
+            emit_expression(emitter, arg2->expression);
+            fprintf(emitter->output, "    fmr 2, 1\n");
+            emit_pop_fp_into(emitter, 1);
+            fprintf(emitter->output, "    fcmpu 0, 1, 2\n");
+            fprintf(emitter->output, "    %s L_%lu\n", is_min ? "ble" : "bge", (unsigned long)lbl_done);
+            fprintf(emitter->output, "    fmr 1, 2\n");
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        } else {
+            bool_c89 is_signed = type_is_signed_int(expr->resolved_type);
+            emit_expression(emitter, arg1->expression);
+            emit_push_r3(emitter);
+            emit_expression(emitter, arg2->expression);
+            fprintf(emitter->output, "    mr 4, 3\n");
+            emit_pop_into(emitter, 3);
+            fprintf(emitter->output, "    %s 0, 3, 4\n", is_signed ? "cmpw" : "cmplw");
+            fprintf(emitter->output, "    %s L_%lu\n", is_min ? "ble" : "bge", (unsigned long)lbl_done);
+            fprintf(emitter->output, "    mr 3, 4\n");
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        }
+        return;
+    }
+
+    if ((string_slice_equals_cstr(name, "@shlExact") || string_slice_equals_cstr(name, "@shrExact")) &&
+        arg1 != NULL && arg2 != NULL) {
+        bool_c89 is_shl = string_slice_equals_cstr(name, "@shlExact");
+        bool_c89 is_signed = type_is_signed_int(expr->resolved_type);
+        emit_expression(emitter, arg1->expression);
+        emit_push_r3(emitter);
+        emit_expression(emitter, arg2->expression);
+        fprintf(emitter->output, "    mr 4, 3\n");
+        emit_pop_into(emitter, 3);
+        fprintf(emitter->output, "    %s 3, 3, 4\n", is_shl ? "slw" : (is_signed ? "sraw" : "srw"));
+        return;
+    }
+
+    if (string_slice_equals_cstr(name, "@reduce") && arg1 != NULL && arg2 != NULL) {
+        SemanticType *vt = arg2->expression->resolved_type;
+        if (vt != NULL && (vt->kind == SEM_TYPE_VECTOR || vt->kind == SEM_TYPE_ARRAY) &&
+            arg1->expression->kind == EXPR_ENUM_LITERAL) {
+            StringSlice opname = arg1->expression->data.enum_literal.name;
+            uint32_t_c89 len = vt->data.array.length;
+            SemanticType *et = vt->data.array.element_type;
+            uint32_t_c89 esz = et->size_bytes;
+            uint32_t_c89 i;
+            emit_lvalue_address(emitter, arg2->expression);
+            fprintf(emitter->output, "    mr 11, 3\n");
+            emit_load_from_addr_reg(emitter, 3, 11, 0, et);
+            for (i = 1U; i < len; i += 1U) {
+                emit_load_from_addr_reg(emitter, 4, 11, (int32_t_c89)(i * esz), et);
+                if (string_slice_equals_cstr(opname, "Add")) fprintf(emitter->output, "    add 3, 3, 4\n");
+                else if (string_slice_equals_cstr(opname, "Mul")) fprintf(emitter->output, "    mullw 3, 3, 4\n");
+                else if (string_slice_equals_cstr(opname, "And")) fprintf(emitter->output, "    and 3, 3, 4\n");
+                else if (string_slice_equals_cstr(opname, "Or"))  fprintf(emitter->output, "    or 3, 3, 4\n");
+                else if (string_slice_equals_cstr(opname, "Xor")) fprintf(emitter->output, "    xor 3, 3, 4\n");
+                else if (string_slice_equals_cstr(opname, "Min") || string_slice_equals_cstr(opname, "Max")) {
+                    uint32_t_c89 lbl_k = allocate_label(emitter);
+                    fprintf(emitter->output, "    cmpw 0, 3, 4\n");
+                    fprintf(emitter->output, "    %s L_%lu\n",
+                            string_slice_equals_cstr(opname, "Min") ? "ble" : "bge",
+                            (unsigned long)lbl_k);
+                    fprintf(emitter->output, "    mr 3, 4\n");
+                    fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_k);
+                }
+            }
+            return;
+        }
     }
 
     if (string_slice_equals_cstr(name, "@sizeOf")) {

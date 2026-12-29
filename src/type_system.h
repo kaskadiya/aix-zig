@@ -14,6 +14,7 @@ typedef enum SemanticTypeKind {
     SEM_TYPE_TYPE,
     SEM_TYPE_POINTER,
     SEM_TYPE_ARRAY,
+    SEM_TYPE_VECTOR,
     SEM_TYPE_SLICE,
     SEM_TYPE_STRUCT,
     SEM_TYPE_UNION,

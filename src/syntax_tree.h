@@ -22,6 +22,7 @@ typedef enum TypeExpressionKind {
     TYPE_EXPR_POINTER,
     TYPE_EXPR_SLICE,
     TYPE_EXPR_ARRAY,
+    TYPE_EXPR_VECTOR,
     TYPE_EXPR_STRUCT,
     TYPE_EXPR_UNION,
     TYPE_EXPR_ENUM,

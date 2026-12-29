@@ -754,6 +754,18 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
             expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '@TypeOf'");
             return type_expr;
         }
+        if (string_slice_equals_cstr(btok.lexeme, "@Vector")) {
+            advance_token(parser);
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after '@Vector'");
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_VECTOR;
+            type_expr->location = btok.location;
+            type_expr->data.array.length_expr = parse_expression(parser);
+            expect_token(parser, TOKEN_COMMA, "expected ',' in '@Vector(len, T)'");
+            type_expr->data.array.element_type = parse_type_expression(parser);
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '@Vector'");
+            return type_expr;
+        }
         if (string_slice_equals_cstr(btok.lexeme, "@Type")) {
             advance_token(parser);
             expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after '@Type'");
@@ -935,7 +947,10 @@ static Expression *parse_brace_initializer(Parser *parser,
 static bool_c89 builtin_takes_first_type_arg(StringSlice name) {
     return string_slice_equals_cstr(name, "@as") ||
            string_slice_equals_cstr(name, "@sizeOf") ||
+           string_slice_equals_cstr(name, "@bitSizeOf") ||
            string_slice_equals_cstr(name, "@alignOf") ||
+           string_slice_equals_cstr(name, "@offsetOf") ||
+           string_slice_equals_cstr(name, "@typeName") ||
            string_slice_equals_cstr(name, "@fromBackingInt") ||
            string_slice_equals_cstr(name, "@hasDecl") ||
            string_slice_equals_cstr(name, "@hasField") ||
@@ -2265,7 +2280,8 @@ static bool_c89 is_type_definition_start(const Parser *parser) {
            check_token(parser, TOKEN_KEYWORD_OPAQUE) ||
            check_token(parser, TOKEN_KEYWORD_ERROR) ||
            (check_token(parser, TOKEN_BUILTIN_IDENTIFIER) &&
-            string_slice_equals_cstr(parser->current.lexeme, "@Type")) ||
+            (string_slice_equals_cstr(parser->current.lexeme, "@Type") ||
+             string_slice_equals_cstr(parser->current.lexeme, "@Vector"))) ||
            (check_token(parser, TOKEN_IDENTIFIER) &&
             peek_next_token((Parser *)parser).kind == TOKEN_PIPE_PIPE) ||
            (check_token(parser, TOKEN_KEYWORD_EXTERN) &&

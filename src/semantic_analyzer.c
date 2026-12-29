@@ -1055,7 +1055,7 @@ static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice
     if (string_slice_equals_cstr(name, "type")) return analyzer->type_type;
     if (string_slice_equals_cstr(name, "anyerror")) return analyzer->type_error_set;
 
-    /* Arbitrary bit-width integers: u1..u64, i1..i64 */
+    /* Arbitrary bit-width integers: u1..u128, i1..i128 */
     if (name.length >= 2U && (name.data[0] == 'u' || name.data[0] == 'i')) {
         uint32_t_c89 bits = 0U;
         size_t idx;
@@ -1067,7 +1067,7 @@ static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice
             }
             bits = bits * 10U + (uint32_t_c89)(name.data[idx] - '0');
         }
-        if (all_digits && bits >= 1U && bits <= 64U) {
+        if (all_digits && bits >= 1U && bits <= 128U) {
             return make_integer_type(analyzer->arena, bits,
                                      (name.data[0] == 'i') ? BOOL_TRUE : BOOL_FALSE);
         }
@@ -1201,19 +1201,20 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
             result->data.slice.has_zero_sentinel = type_expr->data.slice.has_zero_sentinel;
             break;
         }
-        case TYPE_EXPR_ARRAY: {
+        case TYPE_EXPR_ARRAY:
+        case TYPE_EXPR_VECTOR: {
             SemanticType *elem = resolve_type_expression(analyzer, type_expr->data.array.element_type);
             int32_t_c89 len = 0;
             uint32_t_c89 elem_count;
 
             if (!evaluate_constant_int(analyzer, type_expr->data.array.length_expr, &len) || len < 0) {
                 diagnostic_report_error(analyzer->diagnostics, type_expr->location,
-                                        "array length must be a non-negative compile-time integer");
+                                        "array/vector length must be a non-negative compile-time integer");
                 len = 1;
             }
             elem_count = (uint32_t_c89)len;
             result = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
-            result->kind = SEM_TYPE_ARRAY;
+            result->kind = (type_expr->kind == TYPE_EXPR_VECTOR) ? SEM_TYPE_VECTOR : SEM_TYPE_ARRAY;
             result->align_bytes = elem->align_bytes;
             result->size_bytes = (elem_count + (type_expr->data.array.has_zero_sentinel ? 1U : 0U)) * elem->size_bytes;
             result->data.array.length = elem_count;
@@ -2014,15 +2015,125 @@ static SemanticType *analyze_builtin_call(SemanticAnalyzer *analyzer,
     }
 
     if (string_slice_equals_cstr(name, "@splat")) {
-        SemanticType *elem_expected = (expected_type != NULL && expected_type->kind == SEM_TYPE_ARRAY)
+        SemanticType *elem_expected = (expected_type != NULL &&
+                                       (expected_type->kind == SEM_TYPE_ARRAY ||
+                                        expected_type->kind == SEM_TYPE_VECTOR))
                                           ? expected_type->data.array.element_type
                                           : NULL;
         if (arg1 != NULL) {
             (void)analyze_expression(analyzer, arg1->expression, elem_expected);
         }
-        return (expected_type != NULL && expected_type->kind == SEM_TYPE_ARRAY)
+        return (expected_type != NULL &&
+                (expected_type->kind == SEM_TYPE_ARRAY ||
+                 expected_type->kind == SEM_TYPE_VECTOR))
                    ? expected_type
                    : analyzer->type_i32;
+    }
+
+    if (string_slice_equals_cstr(name, "@bitSizeOf")) {
+        SemanticType *t = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
+        uint32_t_c89 bits = t->size_bytes * 8U;
+        if (t->kind == SEM_TYPE_INTEGER) bits = t->data.integer.bit_width;
+        else if (t->kind == SEM_TYPE_FLOAT) bits = t->data.float_type.bit_width;
+        else if (t->kind == SEM_TYPE_BOOL) bits = 1U;
+        expr->data.builtin_call.has_const_int_result = BOOL_TRUE;
+        expr->data.builtin_call.const_int_result = (int32_t_c89)bits;
+        return (expected_type != NULL && is_integer_or_comptime(expected_type))
+                   ? expected_type
+                   : analyzer->type_u32;
+    }
+
+    if (string_slice_equals_cstr(name, "@offsetOf")) {
+        SemanticType *t = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
+        uint32_t_c89 off = 0U;
+        if (arg1 != NULL && arg1->expression->kind == EXPR_STRING_LITERAL) {
+            StringSlice fn;
+            SemanticStructField *sf;
+            fn.data = arg1->expression->data.string_literal.bytes;
+            fn.length = arg1->expression->data.string_literal.length;
+            sf = find_struct_field(t, fn);
+            if (sf != NULL) off = sf->byte_offset;
+        }
+        expr->data.builtin_call.has_const_int_result = BOOL_TRUE;
+        expr->data.builtin_call.const_int_result = (int32_t_c89)off;
+        return (expected_type != NULL && is_integer_or_comptime(expected_type))
+                   ? expected_type
+                   : analyzer->type_u32;
+    }
+
+    if (string_slice_equals_cstr(name, "@typeName")) {
+        SemanticType *t = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
+        char name_buf[64];
+        size_t nlen;
+        if (t->kind == SEM_TYPE_INTEGER) {
+            sprintf(name_buf, "%c%lu", t->data.integer.is_signed ? 'i' : 'u',
+                    (unsigned long)t->data.integer.bit_width);
+        } else if (t->kind == SEM_TYPE_FLOAT) {
+            sprintf(name_buf, "f%lu", (unsigned long)t->data.float_type.bit_width);
+        } else if (t->kind == SEM_TYPE_BOOL) {
+            strcpy(name_buf, "bool");
+        } else if (t->kind == SEM_TYPE_VOID) {
+            strcpy(name_buf, "void");
+        } else if (t->kind == SEM_TYPE_STRUCT && t->data.struct_type.struct_name.length > 0U) {
+            size_t cn = t->data.struct_type.struct_name.length;
+            if (cn >= sizeof(name_buf)) cn = sizeof(name_buf) - 1U;
+            memcpy(name_buf, t->data.struct_type.struct_name.data, cn);
+            name_buf[cn] = '\0';
+        } else {
+            strcpy(name_buf, "type");
+        }
+        nlen = strlen(name_buf);
+        expr->kind = EXPR_STRING_LITERAL;
+        expr->data.string_literal.bytes = memory_arena_duplicate_string(analyzer->arena, name_buf, nlen);
+        expr->data.string_literal.length = nlen;
+        return (expected_type != NULL && expected_type->kind == SEM_TYPE_SLICE)
+                   ? expected_type
+                   : analyzer->type_c_string;
+    }
+
+    if (string_slice_equals_cstr(name, "@clz") ||
+        string_slice_equals_cstr(name, "@ctz") ||
+        string_slice_equals_cstr(name, "@popCount")) {
+        if (arg1 != NULL) {
+            (void)analyze_expression(analyzer, arg1->expression, NULL);
+        }
+        return (expected_type != NULL && is_integer_or_comptime(expected_type))
+                   ? expected_type
+                   : analyzer->type_u32;
+    }
+
+    if (string_slice_equals_cstr(name, "@byteSwap") ||
+        string_slice_equals_cstr(name, "@abs")) {
+        SemanticType *at = analyzer->type_i32;
+        if (arg1 != NULL) {
+            at = analyze_expression(analyzer, arg1->expression, expected_type);
+        }
+        return (at->kind == SEM_TYPE_COMPTIME_INT && expected_type != NULL) ? expected_type : at;
+    }
+
+    if (string_slice_equals_cstr(name, "@min") ||
+        string_slice_equals_cstr(name, "@max") ||
+        string_slice_equals_cstr(name, "@shlExact") ||
+        string_slice_equals_cstr(name, "@shrExact")) {
+        SemanticType *lt = analyzer->type_i32;
+        if (arg1 != NULL) {
+            lt = analyze_expression(analyzer, arg1->expression, expected_type);
+        }
+        if (arg2 != NULL) {
+            (void)analyze_expression(analyzer, arg2->expression, lt);
+        }
+        return (lt->kind == SEM_TYPE_COMPTIME_INT && expected_type != NULL) ? expected_type : lt;
+    }
+
+    if (string_slice_equals_cstr(name, "@reduce")) {
+        SemanticType *vt = analyzer->type_i32;
+        if (arg2 != NULL) {
+            vt = analyze_expression(analyzer, arg2->expression, NULL);
+            if (vt->kind == SEM_TYPE_VECTOR || vt->kind == SEM_TYPE_ARRAY) {
+                return vt->data.array.element_type;
+            }
+        }
+        return vt;
     }
 
     if (string_slice_equals_cstr(name, "@embedFile")) {
@@ -2548,7 +2659,7 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
         case EXPR_INDEX: {
             SemanticType *base_type = analyze_expression(analyzer, expr->data.index_access.base, NULL);
             (void)analyze_expression(analyzer, expr->data.index_access.index, analyzer->type_u32);
-            if (base_type->kind == SEM_TYPE_ARRAY) {
+            if (base_type->kind == SEM_TYPE_ARRAY || base_type->kind == SEM_TYPE_VECTOR) {
                 result = base_type->data.array.element_type;
             } else if (base_type->kind == SEM_TYPE_POINTER) {
                 result = base_type->data.pointer.element_type;
@@ -2984,7 +3095,7 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 atype = inner_expected;
             }
 
-            if (atype != NULL && atype->kind == SEM_TYPE_ARRAY) {
+            if (atype != NULL && (atype->kind == SEM_TYPE_ARRAY || atype->kind == SEM_TYPE_VECTOR)) {
                 for (item = expr->data.array_init.first_elem; item != NULL; item = item->next) {
                     (void)analyze_expression(analyzer, item->expression, atype->data.array.element_type);
                 }
@@ -3492,11 +3603,14 @@ static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl)
     analyzer->current_label = NULL;
     decl->data.function.sret_slot_offset = -1;
 
-    /* Reserve hidden sret pointer in r3 for functions returning struct/union/array by value */
+    /* Reserve hidden sret pointer in r3 for struct/union/array/vector/128-bit returns */
     if (analyzer->current_return_type != NULL &&
         (analyzer->current_return_type->kind == SEM_TYPE_STRUCT ||
          analyzer->current_return_type->kind == SEM_TYPE_UNION ||
-         analyzer->current_return_type->kind == SEM_TYPE_ARRAY)) {
+         analyzer->current_return_type->kind == SEM_TYPE_ARRAY ||
+         analyzer->current_return_type->kind == SEM_TYPE_VECTOR ||
+         (analyzer->current_return_type->kind == SEM_TYPE_INTEGER &&
+          analyzer->current_return_type->data.integer.bit_width > 64U))) {
         decl->data.function.sret_slot_offset = allocate_raw_word(analyzer);
         gpr_index = 1U;
     }

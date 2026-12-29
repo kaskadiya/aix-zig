@@ -95,6 +95,7 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
             dst->data.slice.element_type = ast_clone_type_expr(arena, src->data.slice.element_type);
             break;
         case TYPE_EXPR_ARRAY:
+        case TYPE_EXPR_VECTOR:
             dst->data.array.length_expr = ast_clone_expression(arena, src->data.array.length_expr);
             dst->data.array.element_type = ast_clone_type_expr(arena, src->data.array.element_type);
             break;
