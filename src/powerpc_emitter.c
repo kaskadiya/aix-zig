@@ -113,6 +113,14 @@ static bool_c89 type_is_f32(const SemanticType *type) {
     return type != NULL && type->kind == SEM_TYPE_FLOAT && type->data.float_type.bit_width == 32U;
 }
 
+static bool_c89 type_is_f80(const SemanticType *type) {
+    return type != NULL && type->kind == SEM_TYPE_FLOAT && type->data.float_type.bit_width == 80U;
+}
+
+static bool_c89 type_is_f128(const SemanticType *type) {
+    return type != NULL && type->kind == SEM_TYPE_FLOAT && type->data.float_type.bit_width == 128U;
+}
+
 static bool_c89 type_is_two_word(const SemanticType *type) {
     if (type == NULL) {
         return BOOL_FALSE;
@@ -295,6 +303,31 @@ static void emit_load_from_addr_reg(PowerPcEmitter *emitter,
             fprintf(emitter->output, "    lhz 3, %ld(%d)\n", (long)disp, addr_reg);
             fprintf(emitter->output, "    bl .__zig_f16_to_f32\n");
             fprintf(emitter->output, "    nop\n");
+        } else if (type_is_f80(type)) {
+            int base = addr_reg;
+            emitter->uses_f80_helpers = BOOL_TRUE;
+            if (addr_reg != 31 && addr_reg != 11) {
+                fprintf(emitter->output, "    mr 11, %d\n", addr_reg);
+                base = 11;
+            }
+            fprintf(emitter->output, "    lwz 3, %ld(%d)\n", (long)disp, base);
+            fprintf(emitter->output, "    lwz 4, %ld(%d)\n", (long)(disp + 4), base);
+            fprintf(emitter->output, "    lhz 5, %ld(%d)\n", (long)(disp + 8), base);
+            fprintf(emitter->output, "    bl .__zig_f80_to_f64\n");
+            fprintf(emitter->output, "    nop\n");
+        } else if (type_is_f128(type)) {
+            int base = addr_reg;
+            emitter->uses_f128_helpers = BOOL_TRUE;
+            if (addr_reg != 31 && addr_reg != 11) {
+                fprintf(emitter->output, "    mr 11, %d\n", addr_reg);
+                base = 11;
+            }
+            fprintf(emitter->output, "    lwz 3, %ld(%d)\n", (long)disp, base);
+            fprintf(emitter->output, "    lwz 4, %ld(%d)\n", (long)(disp + 4), base);
+            fprintf(emitter->output, "    lwz 5, %ld(%d)\n", (long)(disp + 8), base);
+            fprintf(emitter->output, "    lwz 6, %ld(%d)\n", (long)(disp + 12), base);
+            fprintf(emitter->output, "    bl .__zig_f128_to_f64\n");
+            fprintf(emitter->output, "    nop\n");
         } else if (type_is_f32(type)) {
             fprintf(emitter->output, "    lfs 1, %ld(%d)\n", (long)disp, addr_reg);
         } else {
@@ -373,6 +406,40 @@ static void emit_store_to_addr_reg(PowerPcEmitter *emitter,
             } else {
                 fprintf(emitter->output, "    sth 3, %ld(31)\n", (long)disp);
             }
+        } else if (type_is_f80(type)) {
+            int base = 31;
+            emitter->uses_f80_helpers = BOOL_TRUE;
+            if (addr_reg != 31) {
+                emit_push_reg(emitter, addr_reg);
+            }
+            fprintf(emitter->output, "    bl .__zig_f64_to_f80\n");
+            fprintf(emitter->output, "    nop\n");
+            if (addr_reg != 31) {
+                emit_pop_into(emitter, 11);
+                base = 11;
+            }
+            fprintf(emitter->output, "    stw 3, %ld(%d)\n", (long)disp, base);
+            fprintf(emitter->output, "    stw 4, %ld(%d)\n", (long)(disp + 4), base);
+            fprintf(emitter->output, "    sth 5, %ld(%d)\n", (long)(disp + 8), base);
+            fprintf(emitter->output, "    li 6, 0\n");
+            fprintf(emitter->output, "    sth 6, %ld(%d)\n", (long)(disp + 10), base);
+            fprintf(emitter->output, "    stw 6, %ld(%d)\n", (long)(disp + 12), base);
+        } else if (type_is_f128(type)) {
+            int base = 31;
+            emitter->uses_f128_helpers = BOOL_TRUE;
+            if (addr_reg != 31) {
+                emit_push_reg(emitter, addr_reg);
+            }
+            fprintf(emitter->output, "    bl .__zig_f64_to_f128\n");
+            fprintf(emitter->output, "    nop\n");
+            if (addr_reg != 31) {
+                emit_pop_into(emitter, 11);
+                base = 11;
+            }
+            fprintf(emitter->output, "    stw 3, %ld(%d)\n", (long)disp, base);
+            fprintf(emitter->output, "    stw 4, %ld(%d)\n", (long)(disp + 4), base);
+            fprintf(emitter->output, "    stw 5, %ld(%d)\n", (long)(disp + 8), base);
+            fprintf(emitter->output, "    stw 6, %ld(%d)\n", (long)(disp + 12), base);
         } else if (type_is_f32(type)) {
             fprintf(emitter->output, "    stfs 1, %ld(%d)\n", (long)disp, addr_reg);
         } else {
@@ -3078,9 +3145,11 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
             int32_t_c89 dst_off = AIX_LOCAL_BASE_OFFSET + psym->stack_offset;
             uint32_t_c89 idx = psym->param_index;
             if (type_is_float(psym->type)) {
-                fprintf(emitter->output, "    %s %u, %ld(31)\n",
-                        type_is_f32(psym->type) ? "stfs" : "stfd",
-                        (unsigned int)(1U + idx), (long)dst_off);
+                if (!type_is_f16(psym->type) && !type_is_f80(psym->type) && !type_is_f128(psym->type)) {
+                    fprintf(emitter->output, "    %s %u, %ld(31)\n",
+                            type_is_f32(psym->type) ? "stfs" : "stfd",
+                            (unsigned int)(1U + idx), (long)dst_off);
+                }
             } else if (type_is_multiword_aggregate(psym->type)) {
                 uint32_t_c89 nwords = (psym->type->size_bytes + 3U) / 4U;
                 uint32_t_c89 w;
@@ -3118,6 +3187,19 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
                     emit_store_to_addr_reg(emitter, 0, 31, dst_off, psym->type);
                 }
             }
+        }
+    }
+
+    /* Second pass for soft-float parameters (f16, f80, f128) after GPRs are saved */
+    for (param = decl->data.function.first_param; param != NULL; param = param->next) {
+        SymbolEntry *psym = param->resolved_symbol;
+        if (psym != NULL && (type_is_f16(psym->type) || type_is_f80(psym->type) || type_is_f128(psym->type))) {
+            int32_t_c89 dst_off = AIX_LOCAL_BASE_OFFSET + psym->stack_offset;
+            uint32_t_c89 idx = psym->param_index;
+            if (idx > 0U) {
+                fprintf(emitter->output, "    fmr 1, %u\n", (unsigned int)(1U + idx));
+            }
+            emit_store_to_addr_reg(emitter, 1, 31, dst_off, psym->type);
         }
     }
 
@@ -3387,6 +3469,192 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
         fprintf(emitter->output, "    blr\n\n");
     }
 
+    if (emitter->uses_f80_helpers) {
+        /* IEEE-754 80-bit extended (r3, r4, r5) -> binary64 (f1) */
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".__zig_f80_to_f64:\n");
+        fprintf(emitter->output, "    stwu 1, -32(1)\n");
+        fprintf(emitter->output, "    rlwinm 7, 3, 0, 0, 0\n");       /* sign */
+        fprintf(emitter->output, "    rlwinm 8, 3, 16, 17, 31\n");     /* exp15 */
+        fprintf(emitter->output, "    cmpwi 0, 8, 0\n");
+        fprintf(emitter->output, "    bne L_f80_not_zero\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f80_load\n");
+        fprintf(emitter->output, "L_f80_not_zero:\n");
+        fprintf(emitter->output, "    rlwinm 11, 3, 16, 0, 15\n");     /* m_hi top 16 */
+        fprintf(emitter->output, "    rlwinm 12, 4, 16, 16, 31\n");    /* m_hi bot 16 */
+        fprintf(emitter->output, "    or 11, 11, 12\n");
+        fprintf(emitter->output, "    rlwinm 12, 4, 16, 0, 15\n");     /* m_lo top 16 */
+        fprintf(emitter->output, "    rlwinm 6, 5, 0, 16, 31\n");      /* m_lo bot 16 */
+        fprintf(emitter->output, "    or 12, 12, 6\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 32767\n");
+        fprintf(emitter->output, "    bne L_f80_norm\n");
+        fprintf(emitter->output, "    lis 9, 32752\n");                /* 0x7FF00000 */
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    rlwinm 9, 11, 21, 12, 31\n");
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f80_load\n");
+        fprintf(emitter->output, "L_f80_norm:\n");
+        fprintf(emitter->output, "    addi 8, 8, -15360\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 0\n");
+        fprintf(emitter->output, "    bgt L_f80_pos\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f80_load\n");
+        fprintf(emitter->output, "L_f80_pos:\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 2047\n");
+        fprintf(emitter->output, "    blt L_f80_pack\n");
+        fprintf(emitter->output, "    lis 9, 32752\n");
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f80_load\n");
+        fprintf(emitter->output, "L_f80_pack:\n");
+        fprintf(emitter->output, "    rlwinm 8, 8, 20, 1, 11\n");      /* exp11 << 20 */
+        fprintf(emitter->output, "    rlwinm 9, 11, 21, 12, 31\n");    /* (m_hi >> 11) & 0xFFFFF */
+        fprintf(emitter->output, "    or 7, 7, 8\n");
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    rlwinm 8, 11, 21, 0, 10\n");     /* (m_hi & 0x7FF) << 21 */
+        fprintf(emitter->output, "    rlwinm 10, 12, 21, 11, 31\n");   /* m_lo >> 11 */
+        fprintf(emitter->output, "    or 8, 8, 10\n");
+        fprintf(emitter->output, "L_f80_load:\n");
+        fprintf(emitter->output, "    stw 7, 24(1)\n");
+        fprintf(emitter->output, "    stw 8, 28(1)\n");
+        fprintf(emitter->output, "    lfd 1, 24(1)\n");
+        fprintf(emitter->output, "    addi 1, 1, 32\n");
+        fprintf(emitter->output, "    blr\n\n");
+
+        /* IEEE-754 binary64 (f1) -> 80-bit extended (r3, r4, r5) */
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".__zig_f64_to_f80:\n");
+        fprintf(emitter->output, "    stwu 1, -32(1)\n");
+        fprintf(emitter->output, "    stfd 1, 24(1)\n");
+        fprintf(emitter->output, "    lwz 7, 24(1)\n");
+        fprintf(emitter->output, "    lwz 8, 28(1)\n");
+        fprintf(emitter->output, "    addi 1, 1, 32\n");
+        fprintf(emitter->output, "    rlwinm 9, 7, 0, 0, 0\n");        /* sign */
+        fprintf(emitter->output, "    rlwinm 10, 7, 12, 21, 31\n");    /* exp11 */
+        fprintf(emitter->output, "    cmpwi 0, 10, 0\n");
+        fprintf(emitter->output, "    bne L_f64_to_f80_nz\n");
+        fprintf(emitter->output, "    mr 3, 9\n");
+        fprintf(emitter->output, "    li 4, 0\n");
+        fprintf(emitter->output, "    li 5, 0\n");
+        fprintf(emitter->output, "    blr\n");
+        fprintf(emitter->output, "L_f64_to_f80_nz:\n");
+        fprintf(emitter->output, "    cmpwi 0, 10, 2047\n");
+        fprintf(emitter->output, "    bne L_f64_to_f80_norm\n");
+        fprintf(emitter->output, "    li 10, 32767\n");
+        fprintf(emitter->output, "    b L_f64_to_f80_pack\n");
+        fprintf(emitter->output, "L_f64_to_f80_norm:\n");
+        fprintf(emitter->output, "    addi 10, 10, 15360\n");
+        fprintf(emitter->output, "L_f64_to_f80_pack:\n");
+        fprintf(emitter->output, "    rlwinm 10, 10, 16, 1, 15\n");    /* exp15 << 16 */
+        fprintf(emitter->output, "    lis 11, -32768\n");              /* explicit integer bit */
+        fprintf(emitter->output, "    rlwinm 12, 7, 11, 1, 20\n");     /* (w0 & 0xFFFFF) << 11 */
+        fprintf(emitter->output, "    or 11, 11, 12\n");
+        fprintf(emitter->output, "    rlwinm 12, 8, 11, 21, 31\n");    /* w1 >> 21 */
+        fprintf(emitter->output, "    or 11, 11, 12\n");               /* r11 = m_hi */
+        fprintf(emitter->output, "    rlwinm 12, 8, 11, 0, 20\n");     /* r12 = m_lo */
+        fprintf(emitter->output, "    rlwinm 3, 11, 16, 16, 31\n");    /* m_hi >> 16 */
+        fprintf(emitter->output, "    or 3, 3, 9\n");
+        fprintf(emitter->output, "    or 3, 3, 10\n");
+        fprintf(emitter->output, "    rlwinm 4, 11, 16, 0, 15\n");     /* m_hi << 16 */
+        fprintf(emitter->output, "    rlwinm 5, 12, 16, 16, 31\n");    /* m_lo >> 16 */
+        fprintf(emitter->output, "    or 4, 4, 5\n");
+        fprintf(emitter->output, "    andi. 5, 12, 65535\n");          /* m_lo & 0xFFFF */
+        fprintf(emitter->output, "    blr\n\n");
+    }
+
+    if (emitter->uses_f128_helpers) {
+        /* IEEE-754 binary128 (r3, r4, r5, r6) -> binary64 (f1) */
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".__zig_f128_to_f64:\n");
+        fprintf(emitter->output, "    stwu 1, -32(1)\n");
+        fprintf(emitter->output, "    rlwinm 7, 3, 0, 0, 0\n");        /* sign */
+        fprintf(emitter->output, "    rlwinm 8, 3, 16, 17, 31\n");     /* exp15 */
+        fprintf(emitter->output, "    cmpwi 0, 8, 0\n");
+        fprintf(emitter->output, "    bne L_f128_not_zero\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f128_load\n");
+        fprintf(emitter->output, "L_f128_not_zero:\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 32767\n");
+        fprintf(emitter->output, "    bne L_f128_norm\n");
+        fprintf(emitter->output, "    lis 9, 32752\n");                /* 0x7FF00000 */
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    rlwinm 9, 3, 4, 12, 27\n");
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    rlwinm 8, 4, 4, 0, 27\n");
+        fprintf(emitter->output, "    b L_f128_load\n");
+        fprintf(emitter->output, "L_f128_norm:\n");
+        fprintf(emitter->output, "    addi 8, 8, -15360\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 0\n");
+        fprintf(emitter->output, "    bgt L_f128_pos\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f128_load\n");
+        fprintf(emitter->output, "L_f128_pos:\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 2047\n");
+        fprintf(emitter->output, "    blt L_f128_pack\n");
+        fprintf(emitter->output, "    lis 9, 32752\n");
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    li 8, 0\n");
+        fprintf(emitter->output, "    b L_f128_load\n");
+        fprintf(emitter->output, "L_f128_pack:\n");
+        fprintf(emitter->output, "    rlwinm 8, 8, 20, 1, 11\n");      /* exp11 << 20 */
+        fprintf(emitter->output, "    rlwinm 9, 3, 4, 12, 27\n");      /* (q0 & 0xFFFF) << 4 */
+        fprintf(emitter->output, "    rlwinm 10, 4, 4, 28, 31\n");     /* q1 >> 28 */
+        fprintf(emitter->output, "    or 7, 7, 8\n");
+        fprintf(emitter->output, "    or 7, 7, 9\n");
+        fprintf(emitter->output, "    or 7, 7, 10\n");
+        fprintf(emitter->output, "    rlwinm 8, 4, 4, 0, 27\n");       /* q1 << 4 */
+        fprintf(emitter->output, "    rlwinm 9, 5, 4, 28, 31\n");      /* q2 >> 28 */
+        fprintf(emitter->output, "    or 8, 8, 9\n");
+        fprintf(emitter->output, "L_f128_load:\n");
+        fprintf(emitter->output, "    stw 7, 24(1)\n");
+        fprintf(emitter->output, "    stw 8, 28(1)\n");
+        fprintf(emitter->output, "    lfd 1, 24(1)\n");
+        fprintf(emitter->output, "    addi 1, 1, 32\n");
+        fprintf(emitter->output, "    blr\n\n");
+
+        /* IEEE-754 binary64 (f1) -> binary128 (r3, r4, r5, r6) */
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".__zig_f64_to_f128:\n");
+        fprintf(emitter->output, "    stwu 1, -32(1)\n");
+        fprintf(emitter->output, "    stfd 1, 24(1)\n");
+        fprintf(emitter->output, "    lwz 7, 24(1)\n");
+        fprintf(emitter->output, "    lwz 8, 28(1)\n");
+        fprintf(emitter->output, "    addi 1, 1, 32\n");
+        fprintf(emitter->output, "    rlwinm 9, 7, 0, 0, 0\n");        /* sign */
+        fprintf(emitter->output, "    rlwinm 10, 7, 12, 21, 31\n");    /* exp11 */
+        fprintf(emitter->output, "    cmpwi 0, 10, 0\n");
+        fprintf(emitter->output, "    bne L_f64_to_f128_nz\n");
+        fprintf(emitter->output, "    mr 3, 9\n");
+        fprintf(emitter->output, "    li 4, 0\n");
+        fprintf(emitter->output, "    li 5, 0\n");
+        fprintf(emitter->output, "    li 6, 0\n");
+        fprintf(emitter->output, "    blr\n");
+        fprintf(emitter->output, "L_f64_to_f128_nz:\n");
+        fprintf(emitter->output, "    cmpwi 0, 10, 2047\n");
+        fprintf(emitter->output, "    bne L_f64_to_f128_norm\n");
+        fprintf(emitter->output, "    li 10, 32767\n");
+        fprintf(emitter->output, "    b L_f64_to_f128_pack\n");
+        fprintf(emitter->output, "L_f64_to_f128_norm:\n");
+        fprintf(emitter->output, "    addi 10, 10, 15360\n");
+        fprintf(emitter->output, "L_f64_to_f128_pack:\n");
+        fprintf(emitter->output, "    rlwinm 10, 10, 16, 1, 15\n");    /* exp15 << 16 */
+        fprintf(emitter->output, "    rlwinm 3, 7, 28, 16, 31\n");     /* (w0 & 0xFFFF0) >> 4 */
+        fprintf(emitter->output, "    or 3, 3, 9\n");
+        fprintf(emitter->output, "    or 3, 3, 10\n");
+        fprintf(emitter->output, "    rlwinm 4, 7, 28, 0, 3\n");       /* (w0 & 0xF) << 28 */
+        fprintf(emitter->output, "    rlwinm 11, 8, 28, 4, 31\n");     /* w1 >> 4 */
+        fprintf(emitter->output, "    or 4, 4, 11\n");
+        fprintf(emitter->output, "    rlwinm 5, 8, 28, 0, 3\n");       /* (w1 & 0xF) << 28 */
+        fprintf(emitter->output, "    li 6, 0\n");
+        fprintf(emitter->output, "    blr\n\n");
+    }
+
     /* Emit global variables in .data[RW] */
     fprintf(emitter->output, "    .csect .data[RW]\n");
     fprintf(emitter->output, "    .align 2\n");
@@ -3419,6 +3687,52 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
                         fprintf(emitter->output, "g_%.*s:\n", (int)ename.length, ename.data);
                     }
                     fprintf(emitter->output, "    .long 0x%08lx\n", (unsigned long)bits);
+                } else if (sz == 16U) {
+                    double dval = decl->data.variable.initializer->data.float_literal.value;
+                    uint32_t_c89 words[2];
+                    uint32_t_c89 hi_w;
+                    uint32_t_c89 lo_w;
+                    uint32_t_c89 sign_w;
+                    uint32_t_c89 exp11;
+                    uint32_t_c89 exp15;
+                    uint32_t_c89 q0 = 0U, q1 = 0U, q2 = 0U, q3 = 0U;
+                    memcpy(words, &dval, 8U);
+                    if (host_le) {
+                        hi_w = words[1];
+                        lo_w = words[0];
+                    } else {
+                        hi_w = words[0];
+                        lo_w = words[1];
+                    }
+                    sign_w = hi_w & 0x80000000UL;
+                    exp11 = (hi_w >> 20) & 0x7FFU;
+                    if (exp11 == 0U) {
+                        q0 = sign_w;
+                    } else {
+                        exp15 = (exp11 == 2047U) ? 32767U : (exp11 + 15360U);
+                        if (decl->resolved_symbol->type->data.float_type.bit_width == 80U) {
+                            uint32_t_c89 m_hi = 0x80000000UL | ((hi_w & 0xFFFFFUL) << 11) | (lo_w >> 21);
+                            uint32_t_c89 m_lo = lo_w << 11;
+                            q0 = sign_w | (exp15 << 16) | (m_hi >> 16);
+                            q1 = (m_hi << 16) | (m_lo >> 16);
+                            q2 = (m_lo & 0xFFFFUL) << 16;
+                            q3 = 0U;
+                        } else {
+                            q0 = sign_w | (exp15 << 16) | ((hi_w & 0xFFFFFUL) >> 4);
+                            q1 = ((hi_w & 0xFUL) << 28) | (lo_w >> 4);
+                            q2 = (lo_w & 0xFUL) << 28;
+                            q3 = 0U;
+                        }
+                    }
+                    fprintf(emitter->output, "    .align 3\n");
+                    if (decl->linkage == LINKAGE_EXPORT) {
+                        fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
+                        fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
+                    } else {
+                        fprintf(emitter->output, "g_%.*s:\n", (int)ename.length, ename.data);
+                    }
+                    fprintf(emitter->output, "    .long 0x%08lx, 0x%08lx, 0x%08lx, 0x%08lx\n",
+                            (unsigned long)q0, (unsigned long)q1, (unsigned long)q2, (unsigned long)q3);
                 } else {
                     double dval = decl->data.variable.initializer->data.float_literal.value;
                     uint32_t_c89 words[2];

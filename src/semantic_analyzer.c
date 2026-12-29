@@ -87,7 +87,7 @@ static SemanticType *make_integer_type(MemoryArena *arena,
 
 static SemanticType *make_float_type(MemoryArena *arena, uint32_t_c89 bit_width) {
     SemanticType *type;
-    uint32_t_c89 bytes = bit_width / 8U;
+    uint32_t_c89 bytes = (bit_width == 80U) ? 16U : (bit_width / 8U);
 
     type = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
     type->kind = SEM_TYPE_FLOAT;
@@ -346,6 +346,8 @@ void semantic_analyzer_initialize(SemanticAnalyzer *analyzer,
     analyzer->type_f16 = make_float_type(arena, 16U);
     analyzer->type_f32 = make_float_type(arena, 32U);
     analyzer->type_f64 = make_float_type(arena, 64U);
+    analyzer->type_f80 = make_float_type(arena, 80U);
+    analyzer->type_f128 = make_float_type(arena, 128U);
 
     analyzer->type_comptime_int = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
     analyzer->type_comptime_int->kind = SEM_TYPE_COMPTIME_INT;
@@ -374,12 +376,37 @@ void semantic_analyzer_initialize(SemanticAnalyzer *analyzer,
 }
 
 /* --------------------------------------------------------------------------
- * Comptime AST interpreter (functions, loops, comptime var, inline while)
+ * Comptime AST interpreter (values, pointers, slices, structs, arrays, loops)
  * -------------------------------------------------------------------------- */
+
+typedef enum ComptimeValKind {
+    CT_VAL_INT = 0,
+    CT_VAL_PTR,
+    CT_VAL_ARRAY,
+    CT_VAL_SLICE,
+    CT_VAL_STRUCT
+} ComptimeValKind;
+
+typedef struct ComptimeVal ComptimeVal;
+
+typedef struct ComptimeStructFieldVal {
+    StringSlice name;
+    ComptimeVal *val;
+} ComptimeStructFieldVal;
+
+struct ComptimeVal {
+    ComptimeValKind kind;
+    int32_t_c89 int_val;
+    ComptimeVal *pointee;
+    ComptimeVal **elements;
+    uint32_t_c89 length;
+    ComptimeStructFieldVal *fields;
+    uint32_t_c89 field_count;
+};
 
 typedef struct ComptimeVarSlot {
     StringSlice name;
-    int32_t_c89 value;
+    ComptimeVal *cell;
     struct ComptimeVarSlot *next;
 } ComptimeVarSlot;
 
@@ -391,11 +418,62 @@ typedef struct ComptimeEvalState {
     bool_c89 has_returned;
     bool_c89 has_broken;
     bool_c89 has_continued;
-    int32_t_c89 return_value;
+    ComptimeVal *return_value;
 } ComptimeEvalState;
 
-static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c89 *out_val);
+static ComptimeVal *ct_eval_val(ComptimeEvalState *ct, Expression *expr);
+static ComptimeVal *ct_eval_lvalue(ComptimeEvalState *ct, Expression *expr);
 static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt);
+
+static ComptimeVal *ct_make_int(ComptimeEvalState *ct, int32_t_c89 v) {
+    ComptimeVal *val = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+    val->kind = CT_VAL_INT;
+    val->int_val = v;
+    return val;
+}
+
+static ComptimeVal *ct_make_ptr(ComptimeEvalState *ct, ComptimeVal *pointee) {
+    ComptimeVal *val = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+    val->kind = CT_VAL_PTR;
+    val->pointee = pointee;
+    return val;
+}
+
+static ComptimeVal *ct_clone_val(ComptimeEvalState *ct, const ComptimeVal *src) {
+    ComptimeVal *dst;
+    uint32_t_c89 i;
+    if (src == NULL) {
+        return ct_make_int(ct, 0);
+    }
+    dst = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+    dst->kind = src->kind;
+    dst->int_val = src->int_val;
+    dst->pointee = src->pointee;
+    dst->length = src->length;
+    dst->field_count = src->field_count;
+    if (src->kind == CT_VAL_ARRAY && src->length > 0U) {
+        dst->elements = (ComptimeVal **)memory_arena_allocate_zeroed(
+            ct->analyzer->arena, sizeof(ComptimeVal *) * src->length);
+        for (i = 0U; i < src->length; i += 1U) {
+            dst->elements[i] = ct_clone_val(ct, src->elements[i]);
+        }
+    } else if (src->kind == CT_VAL_SLICE) {
+        dst->elements = src->elements;
+    } else if (src->kind == CT_VAL_STRUCT && src->field_count > 0U) {
+        dst->fields = (ComptimeStructFieldVal *)memory_arena_allocate_zeroed(
+            ct->analyzer->arena, sizeof(ComptimeStructFieldVal) * src->field_count);
+        for (i = 0U; i < src->field_count; i += 1U) {
+            dst->fields[i].name = src->fields[i].name;
+            dst->fields[i].val = ct_clone_val(ct, src->fields[i].val);
+        }
+    }
+    return dst;
+}
+
+static void ct_assign_cell(ComptimeEvalState *ct, ComptimeVal *dst, const ComptimeVal *src) {
+    ComptimeVal *copied = ct_clone_val(ct, src);
+    *dst = *copied;
+}
 
 static ComptimeVarSlot *ct_find_var(ComptimeEvalState *ct, StringSlice name) {
     ComptimeVarSlot *v;
@@ -407,126 +485,311 @@ static ComptimeVarSlot *ct_find_var(ComptimeEvalState *ct, StringSlice name) {
     return NULL;
 }
 
-static void ct_bind_var(ComptimeEvalState *ct, StringSlice name, int32_t_c89 val) {
+static void ct_bind_var(ComptimeEvalState *ct, StringSlice name, ComptimeVal *val) {
     ComptimeVarSlot *slot;
     slot = (ComptimeVarSlot *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVarSlot));
     slot->name = name;
-    slot->value = val;
+    slot->cell = ct_clone_val(ct, val);
     slot->next = ct->vars;
     ct->vars = slot;
 }
 
-static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c89 *out_val) {
+static void ct_bind_cell_ref(ComptimeEvalState *ct, StringSlice name, ComptimeVal *cell) {
+    ComptimeVarSlot *slot;
+    slot = (ComptimeVarSlot *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVarSlot));
+    slot->name = name;
+    slot->cell = cell;
+    slot->next = ct->vars;
+    ct->vars = slot;
+}
+
+static ComptimeVal *ct_find_struct_field(ComptimeVal *agg, StringSlice field_name) {
+    uint32_t_c89 i;
+    if (agg == NULL) return NULL;
+    if (agg->kind == CT_VAL_PTR && agg->pointee != NULL) {
+        agg = agg->pointee;
+    }
+    if (agg->kind != CT_VAL_STRUCT) return NULL;
+    for (i = 0U; i < agg->field_count; i += 1U) {
+        if (string_slice_equals(agg->fields[i].name, field_name)) {
+            return agg->fields[i].val;
+        }
+    }
+    return NULL;
+}
+
+static ComptimeVal *ct_eval_lvalue(ComptimeEvalState *ct, Expression *expr) {
+    if (expr == NULL) return NULL;
+    if (expr->kind == EXPR_IDENTIFIER) {
+        ComptimeVarSlot *slot = ct_find_var(ct, expr->data.identifier.name);
+        return (slot != NULL) ? slot->cell : NULL;
+    }
+    if (expr->kind == EXPR_DEREFERENCE) {
+        ComptimeVal *pv = ct_eval_val(ct, expr->data.dereference.operand);
+        if (pv != NULL && pv->kind == CT_VAL_PTR) {
+            return pv->pointee;
+        }
+        return NULL;
+    }
+    if (expr->kind == EXPR_INDEX) {
+        ComptimeVal *base = ct_eval_lvalue(ct, expr->data.index_access.base);
+        ComptimeVal *idx;
+        if (base == NULL) {
+            base = ct_eval_val(ct, expr->data.index_access.base);
+        }
+        if (base != NULL && base->kind == CT_VAL_PTR && base->pointee != NULL) {
+            base = base->pointee;
+        }
+        idx = ct_eval_val(ct, expr->data.index_access.index);
+        if (base != NULL && (base->kind == CT_VAL_ARRAY || base->kind == CT_VAL_SLICE) &&
+            idx != NULL && idx->kind == CT_VAL_INT &&
+            idx->int_val >= 0 && (uint32_t_c89)idx->int_val < base->length) {
+            return base->elements[(uint32_t_c89)idx->int_val];
+        }
+        return NULL;
+    }
+    if (expr->kind == EXPR_FIELD_ACCESS) {
+        ComptimeVal *base = ct_eval_lvalue(ct, expr->data.field_access.base);
+        if (base == NULL) {
+            base = ct_eval_val(ct, expr->data.field_access.base);
+        }
+        return ct_find_struct_field(base, expr->data.field_access.field_name);
+    }
+    return NULL;
+}
+
+static ComptimeVal *ct_eval_val(ComptimeEvalState *ct, Expression *expr) {
     if (expr == NULL) {
-        *out_val = 0;
-        return BOOL_TRUE;
+        return ct_make_int(ct, 0);
     }
     ct->step_count += 1U;
     if (ct->step_count > 20000U) {
         diagnostic_report_error(ct->analyzer->diagnostics, expr->location,
                                 "comptime evaluation exceeded step limit");
-        return BOOL_FALSE;
+        return NULL;
     }
 
     switch (expr->kind) {
         case EXPR_INTEGER_LITERAL:
-            *out_val = (int32_t_c89)expr->data.integer_literal.value_lo;
-            return BOOL_TRUE;
+            return ct_make_int(ct, (int32_t_c89)expr->data.integer_literal.value_lo);
         case EXPR_CHARACTER_LITERAL:
-            *out_val = (int32_t_c89)expr->data.character_literal.value;
-            return BOOL_TRUE;
+            return ct_make_int(ct, (int32_t_c89)expr->data.character_literal.value);
         case EXPR_BOOLEAN_LITERAL:
-            *out_val = expr->data.boolean_literal.value ? 1 : 0;
-            return BOOL_TRUE;
+            return ct_make_int(ct, expr->data.boolean_literal.value ? 1 : 0);
+        case EXPR_STRING_LITERAL: {
+            ComptimeVal *sv = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+            size_t len = expr->data.string_literal.length;
+            size_t i;
+            sv->kind = CT_VAL_SLICE;
+            sv->length = (uint32_t_c89)len;
+            if (len > 0U) {
+                sv->elements = (ComptimeVal **)memory_arena_allocate_zeroed(
+                    ct->analyzer->arena, sizeof(ComptimeVal *) * len);
+                for (i = 0U; i < len; i += 1U) {
+                    sv->elements[i] = ct_make_int(ct, (int32_t_c89)(unsigned char)expr->data.string_literal.bytes[i]);
+                }
+            }
+            return sv;
+        }
+        case EXPR_ARRAY_INITIALIZER: {
+            ComptimeVal *av = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+            ExpressionListItem *item;
+            uint32_t_c89 idx = 0U;
+            av->kind = CT_VAL_ARRAY;
+            av->length = expr->data.array_init.elem_count;
+            if (av->length > 0U) {
+                av->elements = (ComptimeVal **)memory_arena_allocate_zeroed(
+                    ct->analyzer->arena, sizeof(ComptimeVal *) * av->length);
+                for (item = expr->data.array_init.first_elem; item != NULL && idx < av->length; item = item->next, idx += 1U) {
+                    ComptimeVal *ev = ct_eval_val(ct, item->expression);
+                    if (ev == NULL) return NULL;
+                    av->elements[idx] = ct_clone_val(ct, ev);
+                }
+            }
+            return av;
+        }
+        case EXPR_STRUCT_INITIALIZER: {
+            ComptimeVal *sv = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+            FieldInitializer *fi;
+            uint32_t_c89 idx = 0U;
+            sv->kind = CT_VAL_STRUCT;
+            sv->field_count = expr->data.struct_init.field_count;
+            if (sv->field_count > 0U) {
+                sv->fields = (ComptimeStructFieldVal *)memory_arena_allocate_zeroed(
+                    ct->analyzer->arena, sizeof(ComptimeStructFieldVal) * sv->field_count);
+                for (fi = expr->data.struct_init.first_field; fi != NULL && idx < sv->field_count; fi = fi->next, idx += 1U) {
+                    ComptimeVal *fv = ct_eval_val(ct, fi->value);
+                    if (fv == NULL) return NULL;
+                    sv->fields[idx].name = fi->field_name;
+                    sv->fields[idx].val = ct_clone_val(ct, fv);
+                }
+            }
+            return sv;
+        }
         case EXPR_IDENTIFIER: {
             ComptimeVarSlot *slot = ct_find_var(ct, expr->data.identifier.name);
             if (slot != NULL) {
-                *out_val = slot->value;
-                return BOOL_TRUE;
+                return slot->cell;
             }
             {
                 SymbolEntry *sym = lookup_symbol(ct->analyzer, expr->data.identifier.name);
                 if (sym != NULL && sym->has_const_int_value) {
-                    *out_val = sym->const_int_value;
-                    return BOOL_TRUE;
+                    return ct_make_int(ct, sym->const_int_value);
                 }
             }
-            return BOOL_FALSE;
+            return NULL;
+        }
+        case EXPR_DEREFERENCE: {
+            ComptimeVal *pv = ct_eval_val(ct, expr->data.dereference.operand);
+            if (pv != NULL && pv->kind == CT_VAL_PTR && pv->pointee != NULL) {
+                return pv->pointee;
+            }
+            return NULL;
+        }
+        case EXPR_INDEX: {
+            ComptimeVal *cell = ct_eval_lvalue(ct, expr);
+            return cell;
+        }
+        case EXPR_SLICE: {
+            ComptimeVal *base = ct_eval_lvalue(ct, expr->data.slice_expr.base);
+            ComptimeVal *sv;
+            int32_t_c89 start_i = 0;
+            int32_t_c89 end_i;
+            if (base == NULL) {
+                base = ct_eval_val(ct, expr->data.slice_expr.base);
+            }
+            if (base != NULL && base->kind == CT_VAL_PTR && base->pointee != NULL) {
+                base = base->pointee;
+            }
+            if (base == NULL || (base->kind != CT_VAL_ARRAY && base->kind != CT_VAL_SLICE)) {
+                return NULL;
+            }
+            if (expr->data.slice_expr.start_expr != NULL) {
+                ComptimeVal *stv = ct_eval_val(ct, expr->data.slice_expr.start_expr);
+                if (stv == NULL || stv->kind != CT_VAL_INT) return NULL;
+                start_i = stv->int_val;
+            }
+            end_i = (int32_t_c89)base->length;
+            if (expr->data.slice_expr.end_expr != NULL) {
+                ComptimeVal *env = ct_eval_val(ct, expr->data.slice_expr.end_expr);
+                if (env == NULL || env->kind != CT_VAL_INT) return NULL;
+                end_i = env->int_val;
+            }
+            if (start_i < 0 || end_i < start_i || (uint32_t_c89)end_i > base->length) {
+                return NULL;
+            }
+            sv = (ComptimeVal *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVal));
+            sv->kind = CT_VAL_SLICE;
+            sv->length = (uint32_t_c89)(end_i - start_i);
+            sv->elements = (sv->length > 0U) ? (base->elements + (uint32_t_c89)start_i) : NULL;
+            return sv;
+        }
+        case EXPR_FIELD_ACCESS: {
+            ComptimeVal *base = ct_eval_lvalue(ct, expr->data.field_access.base);
+            if (base == NULL) {
+                base = ct_eval_val(ct, expr->data.field_access.base);
+            }
+            if (base != NULL && base->kind == CT_VAL_PTR && base->pointee != NULL) {
+                base = base->pointee;
+            }
+            if (base == NULL) return NULL;
+            if ((base->kind == CT_VAL_ARRAY || base->kind == CT_VAL_SLICE) &&
+                string_slice_equals_cstr(expr->data.field_access.field_name, "len")) {
+                return ct_make_int(ct, (int32_t_c89)base->length);
+            }
+            if (base->kind == CT_VAL_STRUCT) {
+                return ct_find_struct_field(base, expr->data.field_access.field_name);
+            }
+            return NULL;
         }
         case EXPR_UNARY: {
-            int32_t_c89 v;
-            if (!ct_eval_expr(ct, expr->data.unary.operand, &v)) return BOOL_FALSE;
+            ComptimeVal *v;
+            if (expr->data.unary.op == UNARY_ADDRESS_OF) {
+                ComptimeVal *cell = ct_eval_lvalue(ct, expr->data.unary.operand);
+                if (cell == NULL) return NULL;
+                return ct_make_ptr(ct, cell);
+            }
+            v = ct_eval_val(ct, expr->data.unary.operand);
+            if (v == NULL || v->kind != CT_VAL_INT) return NULL;
             switch (expr->data.unary.op) {
                 case UNARY_NEGATE:
-                case UNARY_NEGATE_WRAP: *out_val = -v; return BOOL_TRUE;
-                case UNARY_BITWISE_NOT: *out_val = ~v; return BOOL_TRUE;
-                case UNARY_LOGICAL_NOT: *out_val = (v == 0) ? 1 : 0; return BOOL_TRUE;
-                default: return BOOL_FALSE;
+                case UNARY_NEGATE_WRAP: return ct_make_int(ct, -v->int_val);
+                case UNARY_BITWISE_NOT: return ct_make_int(ct, ~v->int_val);
+                case UNARY_LOGICAL_NOT: return ct_make_int(ct, (v->int_val == 0) ? 1 : 0);
+                default: return NULL;
             }
         }
         case EXPR_BINARY: {
+            ComptimeVal *lv;
+            ComptimeVal *rv;
             int32_t_c89 l, r;
             BinaryOperator op = expr->data.binary.op;
-            if (!ct_eval_expr(ct, expr->data.binary.left, &l)) return BOOL_FALSE;
-            if (op == BINARY_LOGICAL_AND && l == 0) { *out_val = 0; return BOOL_TRUE; }
-            if (op == BINARY_LOGICAL_OR && l != 0)  { *out_val = 1; return BOOL_TRUE; }
-            if (!ct_eval_expr(ct, expr->data.binary.right, &r)) return BOOL_FALSE;
+            lv = ct_eval_val(ct, expr->data.binary.left);
+            if (lv == NULL || lv->kind != CT_VAL_INT) return NULL;
+            l = lv->int_val;
+            if (op == BINARY_LOGICAL_AND && l == 0) return ct_make_int(ct, 0);
+            if (op == BINARY_LOGICAL_OR && l != 0)  return ct_make_int(ct, 1);
+            rv = ct_eval_val(ct, expr->data.binary.right);
+            if (rv == NULL || rv->kind != CT_VAL_INT) return NULL;
+            r = rv->int_val;
             switch (op) {
                 case BINARY_ADD:
-                case BINARY_ADD_WRAP:      *out_val = l + r; return BOOL_TRUE;
+                case BINARY_ADD_WRAP:      return ct_make_int(ct, l + r);
                 case BINARY_SUBTRACT:
-                case BINARY_SUBTRACT_WRAP: *out_val = l - r; return BOOL_TRUE;
+                case BINARY_SUBTRACT_WRAP: return ct_make_int(ct, l - r);
                 case BINARY_MULTIPLY:
-                case BINARY_MULTIPLY_WRAP: *out_val = l * r; return BOOL_TRUE;
-                case BINARY_DIVIDE:        if (r == 0) return BOOL_FALSE; *out_val = l / r; return BOOL_TRUE;
-                case BINARY_REMAINDER:     if (r == 0) return BOOL_FALSE; *out_val = l % r; return BOOL_TRUE;
-                case BINARY_BITWISE_AND:   *out_val = l & r; return BOOL_TRUE;
-                case BINARY_BITWISE_OR:    *out_val = l | r; return BOOL_TRUE;
-                case BINARY_BITWISE_XOR:   *out_val = l ^ r; return BOOL_TRUE;
-                case BINARY_SHIFT_LEFT:    *out_val = l << r; return BOOL_TRUE;
-                case BINARY_SHIFT_RIGHT:   *out_val = l >> r; return BOOL_TRUE;
-                case BINARY_EQUAL:         *out_val = (l == r) ? 1 : 0; return BOOL_TRUE;
-                case BINARY_NOT_EQUAL:     *out_val = (l != r) ? 1 : 0; return BOOL_TRUE;
-                case BINARY_LESS:          *out_val = (l < r)  ? 1 : 0; return BOOL_TRUE;
-                case BINARY_LESS_EQUAL:    *out_val = (l <= r) ? 1 : 0; return BOOL_TRUE;
-                case BINARY_GREATER:       *out_val = (l > r)  ? 1 : 0; return BOOL_TRUE;
-                case BINARY_GREATER_EQUAL: *out_val = (l >= r) ? 1 : 0; return BOOL_TRUE;
-                case BINARY_LOGICAL_AND:   *out_val = (l != 0 && r != 0) ? 1 : 0; return BOOL_TRUE;
-                case BINARY_LOGICAL_OR:    *out_val = (l != 0 || r != 0) ? 1 : 0; return BOOL_TRUE;
-                default: return BOOL_FALSE;
+                case BINARY_MULTIPLY_WRAP: return ct_make_int(ct, l * r);
+                case BINARY_DIVIDE:        if (r == 0) return NULL; return ct_make_int(ct, l / r);
+                case BINARY_REMAINDER:     if (r == 0) return NULL; return ct_make_int(ct, l % r);
+                case BINARY_BITWISE_AND:   return ct_make_int(ct, l & r);
+                case BINARY_BITWISE_OR:    return ct_make_int(ct, l | r);
+                case BINARY_BITWISE_XOR:   return ct_make_int(ct, l ^ r);
+                case BINARY_SHIFT_LEFT:    return ct_make_int(ct, l << r);
+                case BINARY_SHIFT_RIGHT:   return ct_make_int(ct, l >> r);
+                case BINARY_EQUAL:         return ct_make_int(ct, (l == r) ? 1 : 0);
+                case BINARY_NOT_EQUAL:     return ct_make_int(ct, (l != r) ? 1 : 0);
+                case BINARY_LESS:          return ct_make_int(ct, (l < r)  ? 1 : 0);
+                case BINARY_LESS_EQUAL:    return ct_make_int(ct, (l <= r) ? 1 : 0);
+                case BINARY_GREATER:       return ct_make_int(ct, (l > r)  ? 1 : 0);
+                case BINARY_GREATER_EQUAL: return ct_make_int(ct, (l >= r) ? 1 : 0);
+                case BINARY_LOGICAL_AND:   return ct_make_int(ct, (l != 0 && r != 0) ? 1 : 0);
+                case BINARY_LOGICAL_OR:    return ct_make_int(ct, (l != 0 || r != 0) ? 1 : 0);
+                default: return NULL;
             }
         }
         case EXPR_IF: {
-            int32_t_c89 c;
-            if (!ct_eval_expr(ct, expr->data.if_expr.condition, &c)) return BOOL_FALSE;
-            return ct_eval_expr(ct, c ? expr->data.if_expr.then_expr : expr->data.if_expr.else_expr, out_val);
+            ComptimeVal *cv = ct_eval_val(ct, expr->data.if_expr.condition);
+            if (cv == NULL || cv->kind != CT_VAL_INT) return NULL;
+            return ct_eval_val(ct, cv->int_val ? expr->data.if_expr.then_expr : expr->data.if_expr.else_expr);
         }
         case EXPR_CALL: {
             SymbolEntry *fsym = NULL;
             Declaration *fdecl = NULL;
-            int32_t_c89 arg_vals[16];
+            ComptimeVal *arg_vals[16];
             uint32_t_c89 argc = 0U;
             ExpressionListItem *ai;
             ParameterDecl *pi;
             ComptimeVarSlot *saved_vars;
             bool_c89 saved_ret;
-            int32_t_c89 saved_rval;
+            ComptimeVal *saved_rval;
+            ComptimeVal *ret_result;
 
             if (ct->call_depth >= 64U) {
                 diagnostic_report_error(ct->analyzer->diagnostics, expr->location,
                                         "comptime recursion depth exceeded");
-                return BOOL_FALSE;
+                return NULL;
             }
             if (expr->data.call.callee->kind == EXPR_IDENTIFIER) {
                 fsym = lookup_symbol(ct->analyzer, expr->data.call.callee->data.identifier.name);
             }
             if (fsym == NULL || fsym->kind != SYMBOL_FUNCTION || fsym->generic_decl == NULL ||
                 fsym->generic_decl->data.function.body == NULL) {
-                return BOOL_FALSE;
+                return NULL;
             }
             fdecl = fsym->generic_decl;
             for (ai = expr->data.call.first_arg; ai != NULL && argc < 16U; ai = ai->next) {
-                if (!ct_eval_expr(ct, ai->expression, &arg_vals[argc])) return BOOL_FALSE;
+                arg_vals[argc] = ct_eval_val(ct, ai->expression);
+                if (arg_vals[argc] == NULL) return NULL;
                 argc += 1U;
             }
 
@@ -535,7 +798,7 @@ static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c8
             saved_rval = ct->return_value;
             ct->vars = NULL;
             ct->has_returned = BOOL_FALSE;
-            ct->return_value = 0;
+            ct->return_value = ct_make_int(ct, 0);
             ct->call_depth += 1U;
 
             {
@@ -544,20 +807,35 @@ static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c8
                     ct_bind_var(ct, pi->name, arg_vals[idx]);
                 }
             }
-            (void)ct_eval_stmt(ct, fdecl->data.function.body);
-            *out_val = ct->return_value;
+            if (!ct_eval_stmt(ct, fdecl->data.function.body)) {
+                ct->call_depth -= 1U;
+                ct->vars = saved_vars;
+                ct->has_returned = saved_ret;
+                ct->return_value = saved_rval;
+                return NULL;
+            }
+            ret_result = ct->return_value;
 
             ct->call_depth -= 1U;
             ct->vars = saved_vars;
             ct->has_returned = saved_ret;
             ct->return_value = saved_rval;
-            return BOOL_TRUE;
+            return ret_result;
         }
         case EXPR_COMPTIME:
-            return ct_eval_expr(ct, expr->data.unary.operand, out_val);
+            return ct_eval_val(ct, expr->data.unary.operand);
         default:
-            return BOOL_FALSE;
+            return NULL;
     }
+}
+
+static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c89 *out_val) {
+    ComptimeVal *v = ct_eval_val(ct, expr);
+    if (v == NULL || v->kind != CT_VAL_INT) {
+        return BOOL_FALSE;
+    }
+    *out_val = v->int_val;
+    return BOOL_TRUE;
 }
 
 static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt) {
@@ -577,29 +855,29 @@ static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt) {
             return BOOL_TRUE;
         }
         case STMT_VARIABLE_DECL: {
-            int32_t_c89 v = 0;
-            if (!ct_eval_expr(ct, stmt->data.var_decl.initializer, &v)) return BOOL_FALSE;
+            ComptimeVal *v = ct_eval_val(ct, stmt->data.var_decl.initializer);
+            if (v == NULL) return BOOL_FALSE;
             ct_bind_var(ct, stmt->data.var_decl.name, v);
             return BOOL_TRUE;
         }
         case STMT_ASSIGNMENT: {
-            int32_t_c89 rhs = 0;
-            ComptimeVarSlot *slot = NULL;
-            if (!ct_eval_expr(ct, stmt->data.assignment.value, &rhs)) return BOOL_FALSE;
-            if (stmt->data.assignment.target->kind == EXPR_IDENTIFIER) {
-                slot = ct_find_var(ct, stmt->data.assignment.target->data.identifier.name);
+            ComptimeVal *rhs = ct_eval_val(ct, stmt->data.assignment.value);
+            ComptimeVal *cell = ct_eval_lvalue(ct, stmt->data.assignment.target);
+            if (rhs == NULL || cell == NULL) return BOOL_FALSE;
+            if (stmt->data.assignment.op == ASSIGN_SIMPLE) {
+                ct_assign_cell(ct, cell, rhs);
+                return BOOL_TRUE;
             }
-            if (slot == NULL) return BOOL_FALSE;
+            if (cell->kind != CT_VAL_INT || rhs->kind != CT_VAL_INT) return BOOL_FALSE;
             switch (stmt->data.assignment.op) {
-                case ASSIGN_SIMPLE:        slot->value = rhs; break;
                 case ASSIGN_ADD:
-                case ASSIGN_ADD_WRAP:      slot->value += rhs; break;
+                case ASSIGN_ADD_WRAP:      cell->int_val += rhs->int_val; break;
                 case ASSIGN_SUBTRACT:
-                case ASSIGN_SUBTRACT_WRAP: slot->value -= rhs; break;
+                case ASSIGN_SUBTRACT_WRAP: cell->int_val -= rhs->int_val; break;
                 case ASSIGN_MULTIPLY:
-                case ASSIGN_MULTIPLY_WRAP: slot->value *= rhs; break;
-                case ASSIGN_DIVIDE:        if (rhs != 0) slot->value /= rhs; break;
-                case ASSIGN_REMAINDER:     if (rhs != 0) slot->value %= rhs; break;
+                case ASSIGN_MULTIPLY_WRAP: cell->int_val *= rhs->int_val; break;
+                case ASSIGN_DIVIDE:        if (rhs->int_val != 0) cell->int_val /= rhs->int_val; break;
+                case ASSIGN_REMAINDER:     if (rhs->int_val != 0) cell->int_val %= rhs->int_val; break;
                 default: break;
             }
             return BOOL_TRUE;
@@ -626,12 +904,65 @@ static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt) {
             }
             return BOOL_TRUE;
         }
-        case STMT_RETURN: {
-            int32_t_c89 v = 0;
-            if (stmt->data.return_stmt.value != NULL) {
-                if (!ct_eval_expr(ct, stmt->data.return_stmt.value, &v)) return BOOL_FALSE;
+        case STMT_FOR: {
+            ComptimeVarSlot *saved = ct->vars;
+            if (stmt->data.for_stmt.is_range) {
+                int32_t_c89 start_i = 0;
+                int32_t_c89 end_i = 0;
+                int32_t_c89 cur;
+                if (!ct_eval_expr(ct, stmt->data.for_stmt.iterable, &start_i)) return BOOL_FALSE;
+                if (!ct_eval_expr(ct, stmt->data.for_stmt.range_end, &end_i)) return BOOL_FALSE;
+                for (cur = start_i; cur < end_i; cur += 1) {
+                    ct->vars = saved;
+                    ct_bind_var(ct, stmt->data.for_stmt.elem_capture, ct_make_int(ct, cur));
+                    if (stmt->data.for_stmt.has_index_capture) {
+                        ct_bind_var(ct, stmt->data.for_stmt.index_capture, ct_make_int(ct, cur - start_i));
+                    }
+                    if (!ct_eval_stmt(ct, stmt->data.for_stmt.body)) { ct->vars = saved; return BOOL_FALSE; }
+                    if (ct->has_returned) break;
+                    if (ct->has_broken) { ct->has_broken = BOOL_FALSE; break; }
+                    ct->has_continued = BOOL_FALSE;
+                }
+                ct->vars = saved;
+                return BOOL_TRUE;
+            } else {
+                ComptimeVal *iter = ct_eval_lvalue(ct, stmt->data.for_stmt.iterable);
+                uint32_t_c89 idx;
+                if (iter == NULL) {
+                    iter = ct_eval_val(ct, stmt->data.for_stmt.iterable);
+                }
+                if (iter != NULL && iter->kind == CT_VAL_PTR && iter->pointee != NULL) {
+                    iter = iter->pointee;
+                }
+                if (iter == NULL || (iter->kind != CT_VAL_ARRAY && iter->kind != CT_VAL_SLICE)) {
+                    return BOOL_FALSE;
+                }
+                for (idx = 0U; idx < iter->length; idx += 1U) {
+                    ct->vars = saved;
+                    if (stmt->data.for_stmt.elem_is_ptr) {
+                        ct_bind_var(ct, stmt->data.for_stmt.elem_capture, ct_make_ptr(ct, iter->elements[idx]));
+                    } else {
+                        ct_bind_cell_ref(ct, stmt->data.for_stmt.elem_capture, iter->elements[idx]);
+                    }
+                    if (stmt->data.for_stmt.has_index_capture) {
+                        ct_bind_var(ct, stmt->data.for_stmt.index_capture, ct_make_int(ct, (int32_t_c89)idx));
+                    }
+                    if (!ct_eval_stmt(ct, stmt->data.for_stmt.body)) { ct->vars = saved; return BOOL_FALSE; }
+                    if (ct->has_returned) break;
+                    if (ct->has_broken) { ct->has_broken = BOOL_FALSE; break; }
+                    ct->has_continued = BOOL_FALSE;
+                }
+                ct->vars = saved;
+                return BOOL_TRUE;
             }
-            ct->return_value = v;
+        }
+        case STMT_RETURN: {
+            ComptimeVal *v = ct_make_int(ct, 0);
+            if (stmt->data.return_stmt.value != NULL) {
+                v = ct_eval_val(ct, stmt->data.return_stmt.value);
+                if (v == NULL) return BOOL_FALSE;
+            }
+            ct->return_value = ct_clone_val(ct, v);
             ct->has_returned = BOOL_TRUE;
             return BOOL_TRUE;
         }
@@ -642,12 +973,77 @@ static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt) {
             ct->has_continued = BOOL_TRUE;
             return BOOL_TRUE;
         case STMT_EXPRESSION: {
-            int32_t_c89 dummy;
-            return ct_eval_expr(ct, stmt->data.expr_stmt.expression, &dummy);
+            ComptimeVal *dummy = ct_eval_val(ct, stmt->data.expr_stmt.expression);
+            return (dummy != NULL) ? BOOL_TRUE : BOOL_FALSE;
         }
         default:
             return BOOL_TRUE;
     }
+}
+
+static bool_c89 ct_materialize_expr(MemoryArena *arena,
+                                   const ComptimeVal *val,
+                                   SourceLocation loc,
+                                   Expression *out_expr) {
+    uint32_t_c89 i;
+    if (val == NULL || out_expr == NULL) return BOOL_FALSE;
+    out_expr->location = loc;
+    if (val->kind == CT_VAL_INT) {
+        out_expr->kind = EXPR_INTEGER_LITERAL;
+        out_expr->data.integer_literal.value_hi = (val->int_val < 0) ? 0xFFFFFFFFU : 0U;
+        out_expr->data.integer_literal.value_lo = (uint32_t_c89)val->int_val;
+        out_expr->data.integer_literal.is_negative = (val->int_val < 0) ? BOOL_TRUE : BOOL_FALSE;
+        return BOOL_TRUE;
+    }
+    if (val->kind == CT_VAL_ARRAY) {
+        ExpressionListItem *head = NULL;
+        ExpressionListItem *tail = NULL;
+        for (i = 0U; i < val->length; i += 1U) {
+            Expression *elem_e = (Expression *)memory_arena_allocate_zeroed(arena, sizeof(Expression));
+            ExpressionListItem *item = (ExpressionListItem *)memory_arena_allocate_zeroed(arena, sizeof(ExpressionListItem));
+            if (!ct_materialize_expr(arena, val->elements[i], loc, elem_e)) return BOOL_FALSE;
+            item->expression = elem_e;
+            if (head == NULL) head = item; else tail->next = item;
+            tail = item;
+        }
+        out_expr->kind = EXPR_ARRAY_INITIALIZER;
+        out_expr->data.array_init.type_expr = NULL;
+        out_expr->data.array_init.first_elem = head;
+        out_expr->data.array_init.elem_count = val->length;
+        return BOOL_TRUE;
+    }
+    if (val->kind == CT_VAL_STRUCT) {
+        FieldInitializer *head = NULL;
+        FieldInitializer *tail = NULL;
+        for (i = 0U; i < val->field_count; i += 1U) {
+            Expression *field_e = (Expression *)memory_arena_allocate_zeroed(arena, sizeof(Expression));
+            FieldInitializer *fi = (FieldInitializer *)memory_arena_allocate_zeroed(arena, sizeof(FieldInitializer));
+            if (!ct_materialize_expr(arena, val->fields[i].val, loc, field_e)) return BOOL_FALSE;
+            fi->field_name = val->fields[i].name;
+            fi->value = field_e;
+            fi->location = loc;
+            if (head == NULL) head = fi; else tail->next = fi;
+            tail = fi;
+        }
+        out_expr->kind = EXPR_STRUCT_INITIALIZER;
+        out_expr->data.struct_init.type_expr = NULL;
+        out_expr->data.struct_init.first_field = head;
+        out_expr->data.struct_init.field_count = val->field_count;
+        return BOOL_TRUE;
+    }
+    if (val->kind == CT_VAL_SLICE) {
+        char *buf = (char *)memory_arena_allocate_zeroed(arena, val->length + 1U);
+        for (i = 0U; i < val->length; i += 1U) {
+            if (val->elements[i] == NULL || val->elements[i]->kind != CT_VAL_INT) return BOOL_FALSE;
+            buf[i] = (char)(val->elements[i]->int_val & 0xFF);
+        }
+        buf[val->length] = '\0';
+        out_expr->kind = EXPR_STRING_LITERAL;
+        out_expr->data.string_literal.bytes = buf;
+        out_expr->data.string_literal.length = val->length;
+        return BOOL_TRUE;
+    }
+    return BOOL_FALSE;
 }
 
 /* --------------------------------------------------------------------------
@@ -1183,6 +1579,8 @@ static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice
     if (string_slice_equals_cstr(name, "f16")) return analyzer->type_f16;
     if (string_slice_equals_cstr(name, "f32")) return analyzer->type_f32;
     if (string_slice_equals_cstr(name, "f64")) return analyzer->type_f64;
+    if (string_slice_equals_cstr(name, "f80")) return analyzer->type_f80;
+    if (string_slice_equals_cstr(name, "f128")) return analyzer->type_f128;
     if (string_slice_equals_cstr(name, "comptime_int")) return analyzer->type_comptime_int;
     if (string_slice_equals_cstr(name, "comptime_float")) return analyzer->type_comptime_float;
     if (string_slice_equals_cstr(name, "type")) return analyzer->type_type;
@@ -3327,16 +3725,19 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
 
         case EXPR_COMPTIME: {
             ComptimeEvalState ct;
-            int32_t_c89 cval = 0;
+            ComptimeVal *cval;
             memset(&ct, 0, sizeof(ct));
             ct.analyzer = analyzer;
-            if (ct_eval_expr(&ct, expr->data.unary.operand, &cval)) {
+            cval = ct_eval_val(&ct, expr->data.unary.operand);
+            if (cval != NULL && cval->kind == CT_VAL_INT) {
                 expr->kind = EXPR_INTEGER_LITERAL;
-                expr->data.integer_literal.value_hi = (cval < 0) ? 0xFFFFFFFFU : 0U;
-                expr->data.integer_literal.value_lo = (uint32_t_c89)cval;
+                expr->data.integer_literal.value_hi = (cval->int_val < 0) ? 0xFFFFFFFFU : 0U;
+                expr->data.integer_literal.value_lo = (uint32_t_c89)cval->int_val;
                 result = (inner_expected != NULL && inner_expected->kind == SEM_TYPE_INTEGER)
                              ? inner_expected
                              : analyzer->type_comptime_int;
+            } else if (cval != NULL && ct_materialize_expr(analyzer->arena, cval, expr->location, expr)) {
+                result = analyze_expression(analyzer, expr, inner_expected);
             } else {
                 result = analyze_expression(analyzer, expr->data.unary.operand, inner_expected);
             }

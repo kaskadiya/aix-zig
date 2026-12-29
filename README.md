@@ -49,7 +49,7 @@ Common options:
 
 ## Verification
 
-Run the 56-test suite natively on AIX 4.3:
+Run the 58-test suite natively on AIX 4.3:
 
 ```sh
 sh scripts/verify_compiler.sh
@@ -59,10 +59,10 @@ sh scripts/verify_compiler.sh
 
 ### Compiler and Language (Zig 0.17.1)
 
-- **Types**: `void`, `noreturn`, `bool`, arbitrary bit-width integers (`u1`..`u64`, `i1`..`i64`, `usize`, `isize`, `c_int`, `c_char`, `c_short`, `c_long`), `i128`/`u128` (including `+`, `-`, `*`, `/`, `%`, bitwise ops, and casts), IEEE-754 `f16`/`f32`/`f64`, single/many/C/volatile/aligned pointers (`*T`, `[*]T`, `[*:0]T`, `align(N)`, `volatile`), slices (`[]T`, `[:0]T`), fixed arrays (`[N]T`), tuples, `struct` (`extern`, `packed`, methods, `const Self = @This()`, multi-word by-value parameters and `sret` returns), `enum`, bare/`extern`/tagged `union(enum)`, `opaque`, optionals (`?T`, including 3-word `?[]T`/`?i64`/`?u64`), error sets and error unions (`!T`, including 3-word `![]T`/`!i64`/`!u64`, and module-qualified error-set merges `mod.ErrA || mod.ErrB`), function pointers, and `@Vector(N, T)`.
+- **Types**: `void`, `noreturn`, `bool`, arbitrary bit-width integers (`u1`..`u64`, `i1`..`i64`, `usize`, `isize`, `c_int`, `c_char`, `c_short`, `c_long`), `i128`/`u128` (including `+`, `-`, `*`, `/`, `%`, bitwise ops, and casts), IEEE-754 `f16`/`f32`/`f64`/`f80`/`f128` (`f16`, `f80`, and `f128` stored in native IEEE-754 format with PowerPC software conversion helpers), single/many/C/volatile/aligned pointers (`*T`, `[*]T`, `[*:0]T`, `align(N)`, `volatile`), slices (`[]T`, `[:0]T`), fixed arrays (`[N]T`), tuples, `struct` (`extern`, `packed`, methods, `const Self = @This()`, multi-word by-value parameters and `sret` returns), `enum`, bare/`extern`/tagged `union(enum)`, `opaque`, optionals (`?T`, including 3-word `?[]T`/`?i64`/`?u64`), error sets and error unions (`!T`, including 3-word `![]T`/`!i64`/`!u64`, and module-qualified error-set merges `mod.ErrA || mod.ErrB`), function pointers, and `@Vector(N, T)`.
 - **Control flow**: `if`/`else` (including optional and error-union capture `if` statements and expressions), `while` (with continue expressions and optional captures), `for` (ranges, arrays, slices, index and pointer captures), `switch` (expression and statement, multi-case, `a...b` ranges, tagged union payload captures, `else`), labeled blocks and loops (`blk: { break :blk v; }`), `defer`, `errdefer`, `try`, `catch`, `orelse`, `.?`, and `unreachable`.
 - **Arithmetic and operators**: Standard arithmetic, wrapping (`+%`, `-%`, `*%`, `<<%`), saturating (`+|`, `-|`, `*|`, `<<|`), bitwise and shift operators, multiline string literals (`\\...`), compile-time `++` string concatenation, and `@"..."` escaped identifiers.
-- **Comptime and generics**: Generic functions and generic type constructors (`comptime T: type`, `anytype`), cached monomorphization, `comptime` blocks and `comptime var`, bounded `comptime` AST interpreter, `inline for`, `inline while`, and compile-time `if` branch pruning.
+- **Comptime and generics**: Generic functions and generic type constructors (`comptime T: type`, `anytype`), cached monomorphization, `comptime` blocks and `comptime var`, bounded `comptime` AST interpreter (integers, pointers, slices, strings, arrays, structs, `for`/`while` loops, and materialization into runtime values), `inline for`, `inline while`, and compile-time `if` branch pruning.
 - **Builtins**: `@import` (multi-file relative paths and `@import("std")`), `@embedFile`, `@This`, `@TypeOf`, `@typeInfo`, `@Type`, `@typeName`, `@field`, `@hasDecl` (`pub`-only per 0.17), `@hasField`, `@sizeOf`, `@alignOf`, `@bitSizeOf`, `@offsetOf`, `@compileError`, `@splat`, `@reduce`, `@Vector`, `@as`, `@intCast`, `@truncate`, `@bitCast`, `@ptrCast`, `@alignCast`, `@intFromPtr`, `@ptrFromInt`, `@floatFromInt`, `@intFromFloat`, `@backingInt`, `@fromBackingInt`, `@divTrunc`, `@divFloor`, `@divCeil`, `@divExact`, `@mod`, `@rem`, `@shlExact`, `@shrExact`, `@clz`, `@ctz`, `@popCount`, `@byteSwap`, `@abs`, `@min`, `@max`.
 - **AIX 4.3 / PowerPC 604**: Inline PowerPC `asm [volatile] (...)` with `%[name]` register substitution, C ABI interop (`extern "c"`, `export`), AIX XCOFF function descriptors (`[DS]` / TOC), `sret` by-value struct/union/array returns, stack arguments past 8 registers, debug runtime safety traps (`tw 31, 0, 0`), and a multi-pass PowerPC 604 peephole optimizer (`-OReleaseSafe` / `-OReleaseFast` / `-OReleaseSmall`, folding temp-stack spills, compound local assignments, immediate ALU/shift/multiply strength reductions, and comparison/branch sequences).
 - **Zig 0.17.1 removals enforced**: Rejects `i0`, `void{}`, `**`, `errdefer |err|`, `@intFromEnum`, `@enumFromInt`, `@cImport`, and pointers inside `packed struct`.
@@ -94,9 +94,7 @@ All modules are written in Zig 0.17.1 and re-exported from `lib/std.zig`:
 
 - Package manager (`build.zig.zon`).
 - Global graph-coloring register allocator and SSA mid-end IR (optimization is currently a multi-pass PowerPC 604 peephole optimizer plus safety-check stripping in `ReleaseFast`/`ReleaseSmall`).
-- Extended-precision software floating-point types (`f80`, `f128`; `f16`, `f32`, and `f64` are supported).
 - `async`/`await`/`anyframe` coroutines.
-- Arbitrary comptime evaluation of pointers, slices, or complex aggregates.
 - C header translation (`@cImport` was removed in Zig 0.17; declare C symbols with `extern "c"`).
 - Cross-compilation to architectures or operating systems other than 32-bit PowerPC AIX 4.3.
 

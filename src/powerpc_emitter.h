@@ -54,6 +54,8 @@ typedef struct PowerPcEmitter {
     bool_c89 uses_int128_mul;
     bool_c89 uses_int128_div;
     bool_c89 uses_f16_helpers;
+    bool_c89 uses_f80_helpers;
+    bool_c89 uses_f128_helpers;
     bool_c89 emit_test_runner;
     bool_c89 strip_safety_checks;
 
