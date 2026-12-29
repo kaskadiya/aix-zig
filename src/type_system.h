@@ -9,21 +9,27 @@ typedef enum SemanticTypeKind {
     SEM_TYPE_BOOL,
     SEM_TYPE_INTEGER,
     SEM_TYPE_COMPTIME_INT,
+    SEM_TYPE_FLOAT,
+    SEM_TYPE_COMPTIME_FLOAT,
+    SEM_TYPE_TYPE,
     SEM_TYPE_POINTER,
     SEM_TYPE_ARRAY,
     SEM_TYPE_SLICE,
     SEM_TYPE_STRUCT,
+    SEM_TYPE_UNION,
     SEM_TYPE_ENUM,
     SEM_TYPE_OPTIONAL,
     SEM_TYPE_ERROR_SET,
     SEM_TYPE_ERROR_UNION,
-    SEM_TYPE_FUNCTION
+    SEM_TYPE_FUNCTION,
+    SEM_TYPE_MODULE
 } SemanticTypeKind;
 
 typedef struct SemanticStructField {
     StringSlice name;
     SemanticType *field_type;
     uint32_t_c89 byte_offset;
+    int32_t_c89 tag_value; /* for tagged union fields */
     struct SemanticStructField *next;
 } SemanticStructField;
 
@@ -45,6 +51,8 @@ typedef struct SemanticMethodEntry {
     struct SemanticMethodEntry *next;
 } SemanticMethodEntry;
 
+typedef struct LexicalScope LexicalScope;
+
 struct SemanticType {
     SemanticTypeKind kind;
     uint32_t_c89 size_bytes;
@@ -54,6 +62,9 @@ struct SemanticType {
             uint32_t_c89 bit_width;
             bool_c89 is_signed;
         } integer;
+        struct {
+            uint32_t_c89 bit_width; /* 32 or 64 */
+        } float_type;
         struct {
             PointerKind pointer_kind;
             bool_c89 is_const;
@@ -78,25 +89,37 @@ struct SemanticType {
             SemanticMethodEntry *first_method;
         } struct_type;
         struct {
+            bool_c89 is_extern;
+            bool_c89 is_tagged;
+            uint32_t_c89 payload_offset;
+            SemanticType *tag_enum_type;
+            SemanticStructField *first_field;
+            uint32_t_c89 field_count;
+        } union_type;
+        struct {
             SemanticType *backing_type;
             SemanticEnumVariant *first_variant;
             uint32_t_c89 variant_count;
         } enum_type;
         struct {
             SemanticType *child_type;
-            bool_c89 is_null_pointer_opt; /* ?*T uses 4-byte null-pointer representation */
-            uint32_t_c89 flag_offset;     /* offset of has_value byte for non-pointer ?T */
+            bool_c89 is_null_pointer_opt;
+            uint32_t_c89 flag_offset;
         } optional_type;
         struct {
-            SemanticType *error_set_type; /* may be NULL */
+            SemanticType *error_set_type;
             SemanticType *payload_type;
-            uint32_t_c89 error_code_offset; /* offset of 4-byte error code (0 = ok) */
+            uint32_t_c89 error_code_offset;
         } error_union;
         struct {
             SemanticParamType *first_param;
             uint32_t_c89 param_count;
             SemanticType *return_type;
         } function;
+        struct {
+            const char *file_path;
+            LexicalScope *module_scope;
+        } module_type;
     } data;
 };
 

@@ -17,10 +17,13 @@ typedef struct SymbolEntry SymbolEntry;
 
 typedef enum TypeExpressionKind {
     TYPE_EXPR_NAMED = 0,
+    TYPE_EXPR_QUALIFIED,      /* mod.TypeName */
+    TYPE_EXPR_CALL,           /* GenericType(Arg1, ...) */
     TYPE_EXPR_POINTER,
     TYPE_EXPR_SLICE,
     TYPE_EXPR_ARRAY,
     TYPE_EXPR_STRUCT,
+    TYPE_EXPR_UNION,
     TYPE_EXPR_ENUM,
     TYPE_EXPR_OPTIONAL,
     TYPE_EXPR_ERROR_SET,
@@ -53,6 +56,11 @@ typedef struct TypeListItem {
     struct TypeListItem *next;
 } TypeListItem;
 
+typedef struct ExpressionListItem {
+    Expression *expression;
+    struct ExpressionListItem *next;
+} ExpressionListItem;
+
 struct TypeExpression {
     TypeExpressionKind kind;
     SourceLocation location;
@@ -61,6 +69,15 @@ struct TypeExpression {
         struct {
             StringSlice name;
         } named;
+        struct {
+            StringSlice module_name;
+            StringSlice type_name;
+        } qualified;
+        struct {
+            StringSlice callee_name;
+            ExpressionListItem *first_arg;
+            uint32_t_c89 arg_count;
+        } type_call;
         struct {
             PointerKind pointer_kind;
             bool_c89 is_const;
@@ -83,6 +100,13 @@ struct TypeExpression {
             uint32_t_c89 field_count;
             Declaration *first_decl; /* methods and nested decls */
         } struct_type;
+        struct {
+            bool_c89 is_extern;
+            bool_c89 is_tagged_enum; /* union(enum) */
+            TypeExpression *tag_enum_type; /* optional explicit union(Tag) */
+            StructFieldDecl *first_field;
+            uint32_t_c89 field_count;
+        } union_type;
         struct {
             TypeExpression *backing_type; /* optional */
             EnumVariantDecl *first_variant;
@@ -113,6 +137,7 @@ struct TypeExpression {
 
 typedef enum ExpressionKind {
     EXPR_INTEGER_LITERAL = 0,
+    EXPR_FLOAT_LITERAL,
     EXPR_CHARACTER_LITERAL,
     EXPR_STRING_LITERAL,
     EXPR_BOOLEAN_LITERAL,
@@ -121,6 +146,7 @@ typedef enum ExpressionKind {
     EXPR_IDENTIFIER,
     EXPR_ENUM_LITERAL,
     EXPR_ERROR_VALUE,
+    EXPR_TYPE_LITERAL,
     EXPR_UNARY,
     EXPR_BINARY,
     EXPR_CALL,
@@ -135,6 +161,7 @@ typedef enum ExpressionKind {
     EXPR_CATCH,
     EXPR_IF,
     EXPR_SWITCH,
+    EXPR_LABELED_BLOCK,
     EXPR_STRUCT_INITIALIZER,
     EXPR_ARRAY_INITIALIZER
 } ExpressionKind;
@@ -171,11 +198,6 @@ typedef enum BinaryOperator {
     BINARY_LOGICAL_OR
 } BinaryOperator;
 
-typedef struct ExpressionListItem {
-    Expression *expression;
-    struct ExpressionListItem *next;
-} ExpressionListItem;
-
 typedef struct FieldInitializer {
     StringSlice field_name;
     Expression *value;
@@ -192,6 +214,10 @@ typedef struct SwitchCaseItem {
 typedef struct SwitchProng {
     bool_c89 is_else;
     SwitchCaseItem *first_case;
+    bool_c89 has_capture;
+    bool_c89 capture_is_ptr;
+    StringSlice capture_name;
+    SymbolEntry *capture_symbol;
     Expression *result_expr; /* non-NULL when prong is an expression */
     Statement *result_stmt;  /* non-NULL when prong is a block/statement */
     SourceLocation location;
@@ -204,9 +230,13 @@ struct Expression {
     SemanticType *resolved_type;
     union {
         struct {
-            uint32_t_c89 value;
+            uint32_t_c89 value_hi;
+            uint32_t_c89 value_lo;
             bool_c89 is_negative;
         } integer_literal;
+        struct {
+            double value;
+        } float_literal;
         struct {
             uint8_t_c89 value;
         } character_literal;
@@ -230,6 +260,9 @@ struct Expression {
             uint32_t_c89 resolved_error_code;
         } error_value;
         struct {
+            TypeExpression *type_expr;
+        } type_literal;
+        struct {
             UnaryOperator op;
             Expression *operand;
         } unary;
@@ -242,11 +275,13 @@ struct Expression {
             Expression *callee;
             ExpressionListItem *first_arg;
             uint32_t_c89 arg_count;
-            /* Method call resolution: receiver.method(args...) */
+            /* Method call or generic monomorphization resolution */
             bool_c89 is_method_call;
             bool_c89 receiver_needs_address;
             Expression *method_receiver;
             SymbolEntry *resolved_method;
+            /* Number of leading comptime args to skip at runtime */
+            uint32_t_c89 comptime_arg_mask;
         } call;
         struct {
             StringSlice builtin_name;
@@ -267,7 +302,8 @@ struct Expression {
             Expression *base;
             StringSlice field_name;
             int32_t_c89 resolved_offset;
-            SymbolEntry *resolved_method; /* for Type.staticMethod or obj.method */
+            SymbolEntry *resolved_method; /* for Type.staticMethod, mod.func, or obj.method */
+            SymbolEntry *resolved_module_symbol; /* for mod.var or mod.const */
         } field_access;
         struct {
             Expression *operand;
@@ -299,6 +335,10 @@ struct Expression {
             Expression *subject;
             SwitchProng *first_prong;
         } switch_expr;
+        struct {
+            StringSlice label;
+            Statement *body;
+        } labeled_block;
         struct {
             TypeExpression *type_expr; /* NULL for anonymous .{ ... } */
             FieldInitializer *first_field;
@@ -354,6 +394,7 @@ struct Statement {
     struct Statement *next;
     union {
         struct {
+            StringSlice label; /* optional label: { ... } */
             Statement *first_stmt;
         } block;
         struct {
@@ -380,6 +421,7 @@ struct Statement {
             Statement *else_branch; /* optional */
         } if_stmt;
         struct {
+            StringSlice label; /* optional outer: while (...) */
             Expression *condition;
             bool_c89 has_capture;
             StringSlice capture_name;
@@ -388,6 +430,7 @@ struct Statement {
             Statement *body;
         } while_stmt;
         struct {
+            StringSlice label; /* optional outer: for (...) */
             bool_c89 is_range;
             Expression *iterable;    /* array/slice, or range start */
             Expression *range_end;   /* non-NULL if is_range */
@@ -408,6 +451,13 @@ struct Statement {
             Expression *value; /* optional */
         } return_stmt;
         struct {
+            StringSlice target_label; /* optional :label */
+            Expression *value;        /* optional break :label expr; */
+        } break_stmt;
+        struct {
+            StringSlice target_label; /* optional :label */
+        } continue_stmt;
+        struct {
             Statement *deferred_stmt;
         } defer_stmt;
     } data;
@@ -424,6 +474,7 @@ typedef enum LinkageKind {
 } LinkageKind;
 
 typedef struct ParameterDecl {
+    bool_c89 is_comptime;
     StringSlice name;
     TypeExpression *type_expr;
     SourceLocation location;
@@ -442,7 +493,7 @@ struct Declaration {
     bool_c89 is_public;
     LinkageKind linkage;
     StringSlice name;
-    StringSlice emitted_name; /* mangled name for struct methods, else same as name */
+    StringSlice emitted_name; /* mangled name for methods/imports/generics */
     SourceLocation location;
     SymbolEntry *resolved_symbol;
     struct Declaration *next;
@@ -450,6 +501,8 @@ struct Declaration {
         struct {
             ParameterDecl *first_param;
             uint32_t_c89 param_count;
+            bool_c89 has_comptime_params;
+            bool_c89 body_analyzed;
             TypeExpression *return_type;
             Statement *body; /* NULL for extern fn */
             int32_t_c89 local_frame_bytes;

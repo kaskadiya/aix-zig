@@ -1,5 +1,6 @@
 #include "parser.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -10,6 +11,7 @@ static TypeExpression *parse_type_expression(Parser *parser);
 static Expression *parse_expression(Parser *parser);
 static Statement *parse_statement(Parser *parser);
 static Statement *parse_block(Parser *parser);
+static Statement *parse_for_statement(Parser *parser, SourceLocation loc, StringSlice label);
 static Declaration *parse_top_level_declaration(Parser *parser);
 
 /* --------------------------------------------------------------------------
@@ -69,14 +71,18 @@ void parser_initialize(Parser *parser,
 }
 
 /* --------------------------------------------------------------------------
- * Literal decoding helpers
+ * Literal decoding helpers (strict ANSI C89, 64-bit safe)
  * -------------------------------------------------------------------------- */
 
-static uint32_t_c89 parse_integer_value(Parser *parser, Token tok) {
+static void parse_integer_value_64(Parser *parser,
+                                   Token tok,
+                                   uint32_t_c89 *out_hi,
+                                   uint32_t_c89 *out_lo) {
     const char *p = tok.lexeme.data;
     const char *end = tok.lexeme.data + tok.lexeme.length;
     uint32_t_c89 base = 10U;
-    uint32_t_c89 value = 0U;
+    uint32_t_c89 hi = 0U;
+    uint32_t_c89 lo = 0U;
 
     if (tok.lexeme.length >= 2U && p[0] == '0') {
         if (p[1] == 'x' || p[1] == 'X') {
@@ -94,6 +100,12 @@ static uint32_t_c89 parse_integer_value(Parser *parser, Token tok) {
     while (p < end) {
         char ch = *p++;
         uint32_t_c89 digit = 0U;
+        uint32_t_c89 lo_low16;
+        uint32_t_c89 lo_high16;
+        uint32_t_c89 prod_low;
+        uint32_t_c89 prod_mid;
+        uint32_t_c89 carry;
+
         if (ch == '_') {
             continue;
         }
@@ -107,18 +119,45 @@ static uint32_t_c89 parse_integer_value(Parser *parser, Token tok) {
             diagnostic_report_error_with_slice(parser->diagnostics, tok.location,
                                                "invalid digit in integer literal",
                                                tok.lexeme);
-            return 0U;
+            *out_hi = 0U;
+            *out_lo = 0U;
+            return;
         }
         if (digit >= base) {
             diagnostic_report_error_with_slice(parser->diagnostics, tok.location,
                                                "digit out of range for integer literal base",
                                                tok.lexeme);
-            return 0U;
+            *out_hi = 0U;
+            *out_lo = 0U;
+            return;
         }
-        value = value * base + digit;
+
+        /* 64-bit multiply-accumulate: (hi:lo) = (hi:lo) * base + digit */
+        lo_low16 = lo & 0xFFFFU;
+        lo_high16 = (lo >> 16) & 0xFFFFU;
+        prod_low = lo_low16 * base + digit;
+        prod_mid = lo_high16 * base + (prod_low >> 16);
+        carry = prod_mid >> 16;
+        lo = ((prod_mid & 0xFFFFU) << 16) | (prod_low & 0xFFFFU);
+        hi = hi * base + carry;
     }
 
-    return value;
+    *out_hi = hi;
+    *out_lo = lo;
+}
+
+static double parse_float_value(Token tok) {
+    char buf[128];
+    size_t i;
+    size_t j = 0U;
+
+    for (i = 0U; i < tok.lexeme.length && j + 1U < sizeof(buf); i += 1U) {
+        if (tok.lexeme.data[i] != '_') {
+            buf[j++] = tok.lexeme.data[i];
+        }
+    }
+    buf[j] = '\0';
+    return strtod(buf, NULL);
 }
 
 static int hex_digit_value(char ch) {
@@ -277,6 +316,68 @@ static TypeExpression *parse_struct_type(Parser *parser,
     return type_expr;
 }
 
+static TypeExpression *parse_union_type(Parser *parser,
+                                        bool_c89 is_extern,
+                                        SourceLocation loc) {
+    TypeExpression *type_expr;
+    StructFieldDecl *field_tail = NULL;
+
+    type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+    type_expr->kind = TYPE_EXPR_UNION;
+    type_expr->location = loc;
+    type_expr->data.union_type.is_extern = is_extern;
+
+    if (match_token(parser, TOKEN_LEFT_PAREN)) {
+        if (match_token(parser, TOKEN_KEYWORD_ENUM)) {
+            type_expr->data.union_type.is_tagged_enum = BOOL_TRUE;
+        } else {
+            type_expr->data.union_type.is_tagged_enum = BOOL_TRUE;
+            type_expr->data.union_type.tag_enum_type = parse_type_expression(parser);
+        }
+        expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after union tag");
+    }
+
+    expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' to begin union definition");
+    while (!check_token(parser, TOKEN_RIGHT_BRACE) && !check_token(parser, TOKEN_END_OF_FILE)) {
+        StructFieldDecl *field;
+        Token name_tok = parser->current;
+
+        if (!expect_token(parser, TOKEN_IDENTIFIER, "expected union field name")) {
+            break;
+        }
+        field = (StructFieldDecl *)memory_arena_allocate_zeroed(parser->arena, sizeof(StructFieldDecl));
+        field->name = name_tok.lexeme;
+        field->location = name_tok.location;
+
+        if (match_token(parser, TOKEN_COLON)) {
+            field->type_expr = parse_type_expression(parser);
+        } else {
+            /* Void payload shorthand in union(enum): none, */
+            TypeExpression *vt;
+            vt = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            vt->kind = TYPE_EXPR_NAMED;
+            vt->location = name_tok.location;
+            vt->data.named.name.data = "void";
+            vt->data.named.name.length = 4U;
+            field->type_expr = vt;
+        }
+
+        if (field_tail == NULL) {
+            type_expr->data.union_type.first_field = field;
+        } else {
+            field_tail->next = field;
+        }
+        field_tail = field;
+        type_expr->data.union_type.field_count += 1U;
+
+        if (!match_token(parser, TOKEN_COMMA)) {
+            break;
+        }
+    }
+    expect_token(parser, TOKEN_RIGHT_BRACE, "expected '}' to close union definition");
+    return type_expr;
+}
+
 static TypeExpression *parse_enum_type(Parser *parser, SourceLocation loc) {
     TypeExpression *type_expr;
     EnumVariantDecl *tail = NULL;
@@ -369,7 +470,6 @@ static TypeExpression *parse_function_type(Parser *parser, SourceLocation loc) {
     expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'fn' in function type");
     while (!check_token(parser, TOKEN_RIGHT_PAREN) && !check_token(parser, TOKEN_END_OF_FILE)) {
         TypeListItem *item;
-        /* Optional parameter name: name: Type */
         if (check_token(parser, TOKEN_IDENTIFIER) && peek_next_token(parser).kind == TOKEN_COLON) {
             advance_token(parser);
             advance_token(parser);
@@ -404,7 +504,6 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
     SourceLocation loc = parser->current.location;
     TypeExpression *type_expr;
 
-    /* Optional type: ?T */
     if (match_token(parser, TOKEN_QUESTION)) {
         type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
         type_expr->kind = TYPE_EXPR_OPTIONAL;
@@ -413,7 +512,6 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         return type_expr;
     }
 
-    /* Inferred error union: !T */
     if (match_token(parser, TOKEN_BANG)) {
         type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
         type_expr->kind = TYPE_EXPR_ERROR_UNION;
@@ -423,7 +521,6 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         return type_expr;
     }
 
-    /* Single-item pointer: *T or *const T */
     if (match_token(parser, TOKEN_ASTERISK)) {
         type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
         type_expr->kind = TYPE_EXPR_POINTER;
@@ -436,7 +533,6 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         return type_expr;
     }
 
-    /* Slice, many-pointer, C-pointer, or array: [...]T */
     if (match_token(parser, TOKEN_LEFT_BRACKET)) {
         if (match_token(parser, TOKEN_RIGHT_BRACKET)) {
             type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
@@ -506,8 +602,11 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         if (match_token(parser, TOKEN_KEYWORD_STRUCT)) {
             return parse_struct_type(parser, BOOL_TRUE, BOOL_FALSE, loc);
         }
+        if (match_token(parser, TOKEN_KEYWORD_UNION)) {
+            return parse_union_type(parser, BOOL_TRUE, loc);
+        }
         diagnostic_report_error(parser->diagnostics, parser->current.location,
-                                "expected 'struct' after 'extern' in type expression");
+                                "expected 'struct' or 'union' after 'extern' in type expression");
     }
 
     if (match_token(parser, TOKEN_KEYWORD_PACKED)) {
@@ -520,6 +619,10 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
 
     if (match_token(parser, TOKEN_KEYWORD_STRUCT)) {
         return parse_struct_type(parser, BOOL_FALSE, BOOL_FALSE, loc);
+    }
+
+    if (match_token(parser, TOKEN_KEYWORD_UNION)) {
+        return parse_union_type(parser, BOOL_FALSE, loc);
     }
 
     if (match_token(parser, TOKEN_KEYWORD_ENUM)) {
@@ -541,6 +644,45 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         if (string_slice_equals_cstr(tok.lexeme, "i0")) {
             diagnostic_report_error(parser->diagnostics, tok.location,
                                     "type 'i0' was removed in Zig 0.17");
+        }
+
+        /* Qualified type: module.TypeName */
+        if (match_token(parser, TOKEN_PERIOD)) {
+            Token sub_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected type name after '.'");
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_QUALIFIED;
+            type_expr->location = tok.location;
+            type_expr->data.qualified.module_name = tok.lexeme;
+            type_expr->data.qualified.type_name = sub_tok.lexeme;
+            return type_expr;
+        }
+
+        /* Generic type instantiation: Pair(i32) */
+        if (match_token(parser, TOKEN_LEFT_PAREN)) {
+            ExpressionListItem *tail = NULL;
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_CALL;
+            type_expr->location = tok.location;
+            type_expr->data.type_call.callee_name = tok.lexeme;
+
+            while (!check_token(parser, TOKEN_RIGHT_PAREN) && !check_token(parser, TOKEN_END_OF_FILE)) {
+                ExpressionListItem *item;
+                item = (ExpressionListItem *)memory_arena_allocate_zeroed(parser->arena, sizeof(ExpressionListItem));
+                item->expression = parse_expression(parser);
+                if (tail == NULL) {
+                    type_expr->data.type_call.first_arg = item;
+                } else {
+                    tail->next = item;
+                }
+                tail = item;
+                type_expr->data.type_call.arg_count += 1U;
+                if (!match_token(parser, TOKEN_COMMA)) {
+                    break;
+                }
+            }
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after generic type arguments");
+            return type_expr;
         }
 
         type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
@@ -565,7 +707,6 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
 static TypeExpression *parse_type_expression(Parser *parser) {
     TypeExpression *base = parse_primary_type_expression(parser);
 
-    /* Explicit error union: ErrorSet!PayloadType */
     if (match_token(parser, TOKEN_BANG)) {
         TypeExpression *eu;
         eu = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
@@ -580,7 +721,7 @@ static TypeExpression *parse_type_expression(Parser *parser) {
 }
 
 /* --------------------------------------------------------------------------
- * Expression parsing (recursive descent by precedence)
+ * Expression parsing
  * -------------------------------------------------------------------------- */
 
 static Expression *parse_brace_initializer(Parser *parser,
@@ -601,7 +742,7 @@ static Expression *parse_brace_initializer(Parser *parser,
             FieldInitializer *field;
             Token name_tok;
 
-            expect_token(parser, TOKEN_PERIOD, "expected '.' before field name in struct initializer");
+            expect_token(parser, TOKEN_PERIOD, "expected '.' before field name in initializer");
             name_tok = parser->current;
             if (!expect_token(parser, TOKEN_IDENTIFIER, "expected field name")) {
                 break;
@@ -625,7 +766,7 @@ static Expression *parse_brace_initializer(Parser *parser,
                 break;
             }
         }
-        expect_token(parser, TOKEN_RIGHT_BRACE, "expected '}' to close struct initializer");
+        expect_token(parser, TOKEN_RIGHT_BRACE, "expected '}' to close initializer");
         return expr;
     }
 
@@ -706,6 +847,18 @@ static Expression *parse_switch_expression(Parser *parser, SourceLocation loc) {
         }
 
         expect_token(parser, TOKEN_FAT_ARROW, "expected '=>' after switch case");
+        if (match_token(parser, TOKEN_PIPE)) {
+            Token cap_tok;
+            if (match_token(parser, TOKEN_ASTERISK)) {
+                prong->capture_is_ptr = BOOL_TRUE;
+            }
+            cap_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected switch capture identifier");
+            expect_token(parser, TOKEN_PIPE, "expected '|' after switch capture");
+            prong->has_capture = BOOL_TRUE;
+            prong->capture_name = cap_tok.lexeme;
+        }
+
         if (check_token(parser, TOKEN_LEFT_BRACE)) {
             prong->result_stmt = parse_block(parser);
         } else {
@@ -735,7 +888,18 @@ static Expression *parse_primary_expression(Parser *parser) {
         expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
         expr->kind = EXPR_INTEGER_LITERAL;
         expr->location = tok.location;
-        expr->data.integer_literal.value = parse_integer_value(parser, tok);
+        parse_integer_value_64(parser, tok,
+                               &expr->data.integer_literal.value_hi,
+                               &expr->data.integer_literal.value_lo);
+        return expr;
+    }
+
+    if (check_token(parser, TOKEN_FLOAT_LITERAL)) {
+        advance_token(parser);
+        expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+        expr->kind = EXPR_FLOAT_LITERAL;
+        expr->location = tok.location;
+        expr->data.float_literal.value = parse_float_value(tok);
         return expr;
     }
 
@@ -756,6 +920,17 @@ static Expression *parse_primary_expression(Parser *parser) {
         decode_string_literal(parser, tok,
                               &expr->data.string_literal.bytes,
                               &expr->data.string_literal.length);
+        return expr;
+    }
+
+    /* Type expression as value (for generic functions returning struct/union/enum) */
+    if (check_token(parser, TOKEN_KEYWORD_STRUCT) ||
+        check_token(parser, TOKEN_KEYWORD_UNION) ||
+        check_token(parser, TOKEN_KEYWORD_ENUM)) {
+        expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+        expr->kind = EXPR_TYPE_LITERAL;
+        expr->location = tok.location;
+        expr->data.type_literal.type_expr = parse_type_expression(parser);
         return expr;
     }
 
@@ -860,6 +1035,19 @@ static Expression *parse_primary_expression(Parser *parser) {
     }
 
     if (check_token(parser, TOKEN_IDENTIFIER)) {
+        /* Labeled block expression: blk: { ... break :blk val; } */
+        if (peek_next_token(parser).kind == TOKEN_COLON) {
+            Token label_tok = tok;
+            advance_token(parser); /* identifier */
+            advance_token(parser); /* ':' */
+            expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+            expr->kind = EXPR_LABELED_BLOCK;
+            expr->location = label_tok.location;
+            expr->data.labeled_block.label = label_tok.lexeme;
+            expr->data.labeled_block.body = parse_block(parser);
+            return expr;
+        }
+
         advance_token(parser);
 
         if (string_slice_equals_cstr(tok.lexeme, "true") || string_slice_equals_cstr(tok.lexeme, "false")) {
@@ -1015,6 +1203,18 @@ static Expression *parse_postfix_expression(Parser *parser) {
             Expression *field_expr;
 
             expect_token(parser, TOKEN_IDENTIFIER, "expected field name after '.'");
+            /* Qualified struct initializer: mod.Point{ .x = 1 } */
+            if (expr->kind == EXPR_IDENTIFIER && check_token(parser, TOKEN_LEFT_BRACE)) {
+                TypeExpression *qtype;
+                qtype = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+                qtype->kind = TYPE_EXPR_QUALIFIED;
+                qtype->location = expr->location;
+                qtype->data.qualified.module_name = expr->data.identifier.name;
+                qtype->data.qualified.type_name = field_tok.lexeme;
+                expr = parse_brace_initializer(parser, qtype, expr->location);
+                continue;
+            }
+
             field_expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
             field_expr->kind = EXPR_FIELD_ACCESS;
             field_expr->location = loc;
@@ -1309,10 +1509,9 @@ static Statement *parse_expression_or_assignment(Parser *parser, bool_c89 requir
     stmt->location = loc;
     stmt->data.expr_stmt.expression = lhs;
 
-    /* switch statements do not require a trailing semicolon */
-    if (require_semicolon && lhs->kind != EXPR_SWITCH) {
+    if (require_semicolon && lhs->kind != EXPR_SWITCH && lhs->kind != EXPR_LABELED_BLOCK) {
         expect_token(parser, TOKEN_SEMICOLON, "expected ';' after statement");
-    } else if (lhs->kind == EXPR_SWITCH) {
+    } else if (lhs->kind == EXPR_SWITCH || lhs->kind == EXPR_LABELED_BLOCK) {
         match_token(parser, TOKEN_SEMICOLON);
     }
     return stmt;
@@ -1341,13 +1540,40 @@ static Statement *parse_block(Parser *parser) {
     return block;
 }
 
-static Statement *parse_for_statement(Parser *parser, SourceLocation loc) {
+static Statement *parse_while_statement(Parser *parser, SourceLocation loc, StringSlice label) {
+    Statement *stmt;
+
+    stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
+    stmt->kind = STMT_WHILE;
+    stmt->location = loc;
+    stmt->data.while_stmt.label = label;
+    expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'while'");
+    stmt->data.while_stmt.condition = parse_expression(parser);
+    expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after while condition");
+    if (match_token(parser, TOKEN_PIPE)) {
+        Token cap_tok = parser->current;
+        expect_token(parser, TOKEN_IDENTIFIER, "expected optional capture identifier");
+        expect_token(parser, TOKEN_PIPE, "expected '|' after optional capture");
+        stmt->data.while_stmt.has_capture = BOOL_TRUE;
+        stmt->data.while_stmt.capture_name = cap_tok.lexeme;
+    }
+    if (match_token(parser, TOKEN_COLON)) {
+        expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' for while continue expression");
+        stmt->data.while_stmt.continue_stmt = parse_expression_or_assignment(parser, BOOL_FALSE);
+        expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after while continue expression");
+    }
+    stmt->data.while_stmt.body = parse_statement(parser);
+    return stmt;
+}
+
+static Statement *parse_for_statement(Parser *parser, SourceLocation loc, StringSlice label) {
     Statement *stmt;
     Token elem_tok;
 
     stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
     stmt->kind = STMT_FOR;
     stmt->location = loc;
+    stmt->data.for_stmt.label = label;
 
     expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'for'");
     stmt->data.for_stmt.iterable = parse_expression(parser);
@@ -1385,6 +1611,26 @@ static Statement *parse_for_statement(Parser *parser, SourceLocation loc) {
 static Statement *parse_statement(Parser *parser) {
     SourceLocation loc = parser->current.location;
     Statement *stmt;
+    StringSlice empty_label;
+
+    empty_label.data = NULL;
+    empty_label.length = 0U;
+
+    /* Labeled statement: label: while / label: for / label: { ... } */
+    if (check_token(parser, TOKEN_IDENTIFIER) && peek_next_token(parser).kind == TOKEN_COLON) {
+        Token label_tok = parser->current;
+        advance_token(parser); /* label */
+        advance_token(parser); /* ':' */
+        if (match_token(parser, TOKEN_KEYWORD_WHILE)) {
+            return parse_while_statement(parser, loc, label_tok.lexeme);
+        }
+        if (match_token(parser, TOKEN_KEYWORD_FOR)) {
+            return parse_for_statement(parser, loc, label_tok.lexeme);
+        }
+        stmt = parse_block(parser);
+        stmt->data.block.label = label_tok.lexeme;
+        return stmt;
+    }
 
     if (check_token(parser, TOKEN_LEFT_BRACE)) {
         return parse_block(parser);
@@ -1435,30 +1681,11 @@ static Statement *parse_statement(Parser *parser) {
     }
 
     if (match_token(parser, TOKEN_KEYWORD_WHILE)) {
-        stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
-        stmt->kind = STMT_WHILE;
-        stmt->location = loc;
-        expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'while'");
-        stmt->data.while_stmt.condition = parse_expression(parser);
-        expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after while condition");
-        if (match_token(parser, TOKEN_PIPE)) {
-            Token cap_tok = parser->current;
-            expect_token(parser, TOKEN_IDENTIFIER, "expected optional capture identifier");
-            expect_token(parser, TOKEN_PIPE, "expected '|' after optional capture");
-            stmt->data.while_stmt.has_capture = BOOL_TRUE;
-            stmt->data.while_stmt.capture_name = cap_tok.lexeme;
-        }
-        if (match_token(parser, TOKEN_COLON)) {
-            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' for while continue expression");
-            stmt->data.while_stmt.continue_stmt = parse_expression_or_assignment(parser, BOOL_FALSE);
-            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after while continue expression");
-        }
-        stmt->data.while_stmt.body = parse_statement(parser);
-        return stmt;
+        return parse_while_statement(parser, loc, empty_label);
     }
 
     if (match_token(parser, TOKEN_KEYWORD_FOR)) {
-        return parse_for_statement(parser, loc);
+        return parse_for_statement(parser, loc, empty_label);
     }
 
     if (match_token(parser, TOKEN_KEYWORD_RETURN)) {
@@ -1476,6 +1703,14 @@ static Statement *parse_statement(Parser *parser) {
         stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
         stmt->kind = STMT_BREAK;
         stmt->location = loc;
+        if (match_token(parser, TOKEN_COLON)) {
+            Token lbl_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected label after ':' in break");
+            stmt->data.break_stmt.target_label = lbl_tok.lexeme;
+        }
+        if (!check_token(parser, TOKEN_SEMICOLON)) {
+            stmt->data.break_stmt.value = parse_expression(parser);
+        }
         expect_token(parser, TOKEN_SEMICOLON, "expected ';' after break");
         return stmt;
     }
@@ -1484,6 +1719,11 @@ static Statement *parse_statement(Parser *parser) {
         stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
         stmt->kind = STMT_CONTINUE;
         stmt->location = loc;
+        if (match_token(parser, TOKEN_COLON)) {
+            Token lbl_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected label after ':' in continue");
+            stmt->data.continue_stmt.target_label = lbl_tok.lexeme;
+        }
         expect_token(parser, TOKEN_SEMICOLON, "expected ';' after continue");
         return stmt;
     }
@@ -1537,14 +1777,21 @@ static Declaration *parse_function_declaration(Parser *parser,
     expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after function name");
     while (!check_token(parser, TOKEN_RIGHT_PAREN) && !check_token(parser, TOKEN_END_OF_FILE)) {
         ParameterDecl *param;
-        Token param_tok = parser->current;
+        bool_c89 is_comptime = BOOL_FALSE;
+        Token param_tok;
 
+        if (match_token(parser, TOKEN_KEYWORD_COMPTIME)) {
+            is_comptime = BOOL_TRUE;
+            decl->data.function.has_comptime_params = BOOL_TRUE;
+        }
+        param_tok = parser->current;
         if (!expect_token(parser, TOKEN_IDENTIFIER, "expected parameter name")) {
             break;
         }
         expect_token(parser, TOKEN_COLON, "expected ':' after parameter name");
 
         param = (ParameterDecl *)memory_arena_allocate_zeroed(parser->arena, sizeof(ParameterDecl));
+        param->is_comptime = is_comptime;
         param->name = param_tok.lexeme;
         param->location = param_tok.location;
         param->type_expr = parse_type_expression(parser);
@@ -1582,10 +1829,12 @@ static Declaration *parse_function_declaration(Parser *parser,
 
 static bool_c89 is_type_definition_start(const Parser *parser) {
     return check_token(parser, TOKEN_KEYWORD_STRUCT) ||
+           check_token(parser, TOKEN_KEYWORD_UNION) ||
            check_token(parser, TOKEN_KEYWORD_ENUM) ||
            check_token(parser, TOKEN_KEYWORD_ERROR) ||
            (check_token(parser, TOKEN_KEYWORD_EXTERN) &&
-            peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_STRUCT) ||
+            (peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_STRUCT ||
+             peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_UNION)) ||
            (check_token(parser, TOKEN_KEYWORD_PACKED) &&
             peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_STRUCT);
 }

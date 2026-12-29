@@ -65,6 +65,12 @@ run_exit_test "struct_methods" "tests/test_struct_methods.zig" 25
 run_exit_test "optionals" "tests/test_optionals.zig" 50
 run_exit_test "error_unions_and_errdefer" "tests/test_errors.zig" 32
 run_exit_test "function_pointers_and_stack_args" "tests/test_function_pointers.zig" 80
+run_exit_test "int64_arithmetic" "tests/test_int64.zig" 50
+run_exit_test "floating_point_f32_f64" "tests/test_floats.zig" 40
+run_exit_test "unions_and_tagged_unions" "tests/test_unions.zig" 60
+run_exit_test "multifile_import" "tests/test_imports.zig" 47
+run_exit_test "labeled_blocks_and_loops" "tests/test_labeled_blocks.zig" 48
+run_exit_test "comptime_generics" "tests/test_comptime_generics.zig" 55
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"

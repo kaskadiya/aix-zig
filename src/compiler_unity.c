@@ -6,6 +6,7 @@
 #include "diagnostic.c"
 #include "lexer.c"
 #include "parser.c"
+#include "ast_clone.c"
 #include "semantic_analyzer.c"
 #include "powerpc_emitter.c"
 #include "driver.c"

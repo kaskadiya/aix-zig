@@ -1,6 +1,10 @@
 #include "semantic_analyzer.h"
+#include "ast_clone.h"
+#include "lexer.h"
+#include "parser.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -14,6 +18,19 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                                         SemanticType *expected_type);
 static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt);
 static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl);
+static void register_struct_methods(SemanticAnalyzer *analyzer,
+                                    StringSlice struct_name,
+                                    TypeExpression *type_expr,
+                                    SemanticType *struct_type);
+static SemanticType *instantiate_generic_type(SemanticAnalyzer *analyzer,
+                                              SymbolEntry *gen_sym,
+                                              ExpressionListItem *args,
+                                              SourceLocation loc);
+static SymbolEntry *instantiate_generic_function(SemanticAnalyzer *analyzer,
+                                                 SymbolEntry *gen_sym,
+                                                 ExpressionListItem *args,
+                                                 uint32_t_c89 *out_comptime_mask,
+                                                 SourceLocation loc);
 
 /* --------------------------------------------------------------------------
  * Utilities
@@ -24,6 +41,16 @@ static uint32_t_c89 align_up_u32(uint32_t_c89 value, uint32_t_c89 alignment) {
         return value;
     }
     return (value + alignment - 1U) & ~(alignment - 1U);
+}
+
+static void queue_extra_declaration(SemanticAnalyzer *analyzer, Declaration *decl) {
+    decl->next = NULL;
+    if (analyzer->first_extra_decl == NULL) {
+        analyzer->first_extra_decl = decl;
+    } else {
+        analyzer->last_extra_decl->next = decl;
+    }
+    analyzer->last_extra_decl = decl;
 }
 
 static uint32_t_c89 intern_error_code(SemanticAnalyzer *analyzer, StringSlice name) {
@@ -52,9 +79,21 @@ static SemanticType *make_integer_type(MemoryArena *arena,
     type = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
     type->kind = SEM_TYPE_INTEGER;
     type->size_bytes = bytes;
-    type->align_bytes = bytes;
+    type->align_bytes = (bytes > 4U) ? 4U : bytes;
     type->data.integer.bit_width = bit_width;
     type->data.integer.is_signed = is_signed;
+    return type;
+}
+
+static SemanticType *make_float_type(MemoryArena *arena, uint32_t_c89 bit_width) {
+    SemanticType *type;
+    uint32_t_c89 bytes = bit_width / 8U;
+
+    type = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
+    type->kind = SEM_TYPE_FLOAT;
+    type->size_bytes = bytes;
+    type->align_bytes = (bytes > 4U) ? 4U : bytes;
+    type->data.float_type.bit_width = bit_width;
     return type;
 }
 
@@ -125,19 +164,35 @@ static SemanticType *make_error_union_type(MemoryArena *arena,
     return type;
 }
 
-static StringSlice mangle_method_name(MemoryArena *arena,
-                                      StringSlice struct_name,
-                                      StringSlice method_name) {
-    size_t total_len = struct_name.length + 2U + method_name.length;
+static StringSlice mangle_two_names(MemoryArena *arena,
+                                    StringSlice prefix,
+                                    StringSlice suffix) {
+    size_t total_len = prefix.length + 2U + suffix.length;
     char *buf = (char *)memory_arena_allocate(arena, total_len + 1U);
     StringSlice result;
 
-    memcpy(buf, struct_name.data, struct_name.length);
-    buf[struct_name.length] = '_';
-    buf[struct_name.length + 1U] = '_';
-    memcpy(buf + struct_name.length + 2U, method_name.data, method_name.length);
+    memcpy(buf, prefix.data, prefix.length);
+    buf[prefix.length] = '_';
+    buf[prefix.length + 1U] = '_';
+    memcpy(buf + prefix.length + 2U, suffix.data, suffix.length);
     buf[total_len] = '\0';
 
+    result.data = buf;
+    result.length = total_len;
+    return result;
+}
+
+static StringSlice format_prefixed_name(MemoryArena *arena,
+                                        const char *prefix_cstr,
+                                        StringSlice name) {
+    size_t plen = strlen(prefix_cstr);
+    size_t total_len = plen + name.length;
+    char *buf = (char *)memory_arena_allocate(arena, total_len + 1U);
+    StringSlice result;
+
+    memcpy(buf, prefix_cstr, plen);
+    memcpy(buf + plen, name.data, name.length);
+    buf[total_len] = '\0';
     result.data = buf;
     result.length = total_len;
     return result;
@@ -248,6 +303,8 @@ void semantic_analyzer_initialize(SemanticAnalyzer *analyzer,
     analyzer->arena = arena;
     analyzer->diagnostics = diagnostics;
     analyzer->next_error_code = 1U;
+    analyzer->next_module_id = 1U;
+    analyzer->next_generic_id = 1U;
 
     analyzer->type_void = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
     analyzer->type_void->kind = SEM_TYPE_VOID;
@@ -265,11 +322,25 @@ void semantic_analyzer_initialize(SemanticAnalyzer *analyzer,
     analyzer->type_u16 = make_integer_type(arena, 16U, BOOL_FALSE);
     analyzer->type_i32 = make_integer_type(arena, 32U, BOOL_TRUE);
     analyzer->type_u32 = make_integer_type(arena, 32U, BOOL_FALSE);
+    analyzer->type_i64 = make_integer_type(arena, 64U, BOOL_TRUE);
+    analyzer->type_u64 = make_integer_type(arena, 64U, BOOL_FALSE);
+    analyzer->type_f32 = make_float_type(arena, 32U);
+    analyzer->type_f64 = make_float_type(arena, 64U);
 
     analyzer->type_comptime_int = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
     analyzer->type_comptime_int->kind = SEM_TYPE_COMPTIME_INT;
     analyzer->type_comptime_int->size_bytes = 4U;
     analyzer->type_comptime_int->align_bytes = 4U;
+
+    analyzer->type_comptime_float = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
+    analyzer->type_comptime_float->kind = SEM_TYPE_COMPTIME_FLOAT;
+    analyzer->type_comptime_float->size_bytes = 8U;
+    analyzer->type_comptime_float->align_bytes = 4U;
+
+    analyzer->type_type = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
+    analyzer->type_type->kind = SEM_TYPE_TYPE;
+    analyzer->type_type->size_bytes = 0U;
+    analyzer->type_type->align_bytes = 1U;
 
     analyzer->type_error_set = (SemanticType *)memory_arena_allocate_zeroed(arena, sizeof(SemanticType));
     analyzer->type_error_set->kind = SEM_TYPE_ERROR_SET;
@@ -294,7 +365,7 @@ static bool_c89 evaluate_constant_int(SemanticAnalyzer *analyzer,
     }
     switch (expr->kind) {
         case EXPR_INTEGER_LITERAL:
-            *out_value = (int32_t_c89)expr->data.integer_literal.value;
+            *out_value = (int32_t_c89)expr->data.integer_literal.value_lo;
             return BOOL_TRUE;
         case EXPR_CHARACTER_LITERAL:
             *out_value = (int32_t_c89)expr->data.character_literal.value;
@@ -351,6 +422,220 @@ static bool_c89 evaluate_constant_int(SemanticAnalyzer *analyzer,
 }
 
 /* --------------------------------------------------------------------------
+ * Multi-file @import loader
+ * -------------------------------------------------------------------------- */
+
+static char *resolve_import_path(MemoryArena *arena,
+                                 const char *base_file,
+                                 const char *rel_path) {
+    const char *last_slash = NULL;
+    const char *p;
+    size_t dir_len = 0U;
+    size_t rel_len = strlen(rel_path);
+    char *out;
+
+    if (base_file != NULL) {
+        for (p = base_file; *p != '\0'; p += 1) {
+            if (*p == '/' || *p == '\\') {
+                last_slash = p;
+            }
+        }
+        if (last_slash != NULL) {
+            dir_len = (size_t)(last_slash - base_file) + 1U;
+        }
+    }
+
+    out = (char *)memory_arena_allocate(arena, dir_len + rel_len + 1U);
+    if (dir_len > 0U) {
+        memcpy(out, base_file, dir_len);
+    }
+    memcpy(out + dir_len, rel_path, rel_len);
+    out[dir_len + rel_len] = '\0';
+    return out;
+}
+
+static char *read_imported_source(MemoryArena *arena, const char *path, size_t *out_len) {
+    FILE *fp;
+    long sz;
+    char *buf;
+    size_t n;
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return NULL;
+    }
+    fseek(fp, 0L, SEEK_END);
+    sz = ftell(fp);
+    fseek(fp, 0L, SEEK_SET);
+    if (sz < 0L) {
+        fclose(fp);
+        return NULL;
+    }
+    buf = (char *)memory_arena_allocate(arena, (size_t)sz + 1U);
+    n = fread(buf, 1U, (size_t)sz, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    *out_len = n;
+    return buf;
+}
+
+static SemanticType *load_imported_module(SemanticAnalyzer *analyzer,
+                                          const char *rel_path,
+                                          SourceLocation loc) {
+    char *full_path;
+    LoadedModuleEntry *cached;
+    char *source;
+    size_t source_len;
+    Lexer lexer;
+    Parser parser;
+    TranslationUnit *mod_unit;
+    LexicalScope *saved_scope;
+    const char *saved_file;
+    LexicalScope *mod_scope;
+    SemanticType *mod_type;
+    Declaration *decl;
+    char mod_prefix[32];
+
+    full_path = resolve_import_path(analyzer->arena, analyzer->current_file_path, rel_path);
+    for (cached = analyzer->first_module; cached != NULL; cached = cached->next) {
+        if (strcmp(cached->path, full_path) == 0) {
+            return cached->module_type;
+        }
+    }
+
+    source = read_imported_source(analyzer->arena, full_path, &source_len);
+    if (source == NULL) {
+        diagnostic_report_error_with_detail(analyzer->diagnostics, loc,
+                                            "failed to open imported module", full_path);
+        return analyzer->type_void;
+    }
+
+    lexer_initialize(&lexer, full_path, source, source_len, analyzer->diagnostics);
+    parser_initialize(&parser, &lexer, analyzer->arena, analyzer->diagnostics);
+    mod_unit = parser_parse_translation_unit(&parser, full_path);
+
+    sprintf(mod_prefix, "m%lu__", (unsigned long)analyzer->next_module_id);
+    analyzer->next_module_id += 1U;
+
+    mod_scope = (LexicalScope *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(LexicalScope));
+    mod_scope->parent = NULL;
+
+    mod_type = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
+    mod_type->kind = SEM_TYPE_MODULE;
+    mod_type->data.module_type.file_path = full_path;
+    mod_type->data.module_type.module_scope = mod_scope;
+
+    cached = (LoadedModuleEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(LoadedModuleEntry));
+    cached->path = full_path;
+    cached->module_type = mod_type;
+    cached->next = analyzer->first_module;
+    analyzer->first_module = cached;
+
+    saved_scope = analyzer->current_scope;
+    saved_file = analyzer->current_file_path;
+    analyzer->current_scope = mod_scope;
+    analyzer->current_file_path = full_path;
+
+    /* Pass 1a: type aliases */
+    for (decl = mod_unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_TYPE_ALIAS) {
+            SemanticType *t = resolve_type_expression(analyzer, decl->data.type_alias.aliased_type);
+            decl->resolved_symbol = define_symbol(analyzer, SYMBOL_TYPE, decl->name, t,
+                                                  BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+        }
+    }
+    /* Pass 1b: struct methods */
+    for (decl = mod_unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_TYPE_ALIAS &&
+            decl->data.type_alias.aliased_type->kind == TYPE_EXPR_STRUCT) {
+            StringSlice mname = format_prefixed_name(analyzer->arena, mod_prefix, decl->name);
+            register_struct_methods(analyzer, mname, decl->data.type_alias.aliased_type,
+                                    decl->resolved_symbol->type);
+        }
+    }
+    /* Pass 1c: functions and variables */
+    for (decl = mod_unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_FUNCTION) {
+            if (decl->data.function.has_comptime_params) {
+                SymbolEntry *gsym = define_symbol(analyzer, SYMBOL_GENERIC_FUNCTION, decl->name,
+                                                  analyzer->type_type, BOOL_TRUE, decl->is_public,
+                                                  decl->linkage, decl->location);
+                gsym->generic_decl = decl;
+                decl->resolved_symbol = gsym;
+            } else {
+                SemanticType *fn_type = NULL;
+                ParameterDecl *param;
+                SemanticParamType *ptail = NULL;
+                fn_type = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
+                fn_type->kind = SEM_TYPE_FUNCTION;
+                fn_type->size_bytes = 4U;
+                fn_type->align_bytes = 4U;
+                for (param = decl->data.function.first_param; param != NULL; param = param->next) {
+                    SemanticParamType *pn = (SemanticParamType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticParamType));
+                    pn->param_type = resolve_type_expression(analyzer, param->type_expr);
+                    if (ptail == NULL) fn_type->data.function.first_param = pn;
+                    else ptail->next = pn;
+                    ptail = pn;
+                    fn_type->data.function.param_count += 1U;
+                }
+                fn_type->data.function.return_type = resolve_type_expression(analyzer, decl->data.function.return_type);
+                if (decl->linkage == LINKAGE_INTERNAL) {
+                    decl->emitted_name = format_prefixed_name(analyzer->arena, mod_prefix, decl->name);
+                }
+                decl->resolved_symbol = define_symbol(analyzer, SYMBOL_FUNCTION, decl->name, fn_type,
+                                                      BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+                decl->resolved_symbol->emitted_name = decl->emitted_name;
+            }
+        } else if (decl->kind == DECL_VARIABLE) {
+            SemanticType *vtype = NULL;
+            SemanticType *itype = NULL;
+            SymbolEntry *sym;
+            if (decl->data.variable.type_expr != NULL) {
+                vtype = resolve_type_expression(analyzer, decl->data.variable.type_expr);
+            }
+            if (decl->data.variable.initializer != NULL) {
+                itype = analyze_expression(analyzer, decl->data.variable.initializer, vtype);
+            }
+            if (vtype == NULL) {
+                vtype = (itype != NULL && itype->kind != SEM_TYPE_COMPTIME_INT) ? itype : analyzer->type_i32;
+            }
+            if (decl->linkage == LINKAGE_INTERNAL) {
+                decl->emitted_name = format_prefixed_name(analyzer->arena, mod_prefix, decl->name);
+            }
+            sym = define_symbol(analyzer, SYMBOL_GLOBAL_VARIABLE, decl->name, vtype,
+                                decl->data.variable.is_const, decl->is_public, decl->linkage, decl->location);
+            sym->emitted_name = decl->emitted_name;
+            if (decl->data.variable.is_const && decl->data.variable.initializer != NULL) {
+                int32_t_c89 cval;
+                if (evaluate_constant_int(analyzer, decl->data.variable.initializer, &cval)) {
+                    sym->has_const_int_value = BOOL_TRUE;
+                    sym->const_int_value = cval;
+                }
+            }
+            decl->resolved_symbol = sym;
+        }
+    }
+    /* Pass 2: function bodies & queue for emission */
+    for (decl = mod_unit->first_decl; decl != NULL; ) {
+        Declaration *next_decl = decl->next;
+        if (decl->kind == DECL_FUNCTION && !decl->data.function.has_comptime_params) {
+            if (decl->data.function.body != NULL) {
+                analyze_function_body(analyzer, decl);
+            }
+            queue_extra_declaration(analyzer, decl);
+        } else if (decl->kind == DECL_VARIABLE && decl->resolved_symbol != NULL &&
+                   !decl->resolved_symbol->has_const_int_value) {
+            queue_extra_declaration(analyzer, decl);
+        }
+        decl = next_decl;
+    }
+
+    analyzer->current_scope = saved_scope;
+    analyzer->current_file_path = saved_file;
+    return mod_type;
+}
+
+/* --------------------------------------------------------------------------
  * Type resolution
  * -------------------------------------------------------------------------- */
 
@@ -372,7 +657,13 @@ static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice
     if (string_slice_equals_cstr(name, "c_uint")) return analyzer->type_u32;
     if (string_slice_equals_cstr(name, "c_long")) return analyzer->type_i32;
     if (string_slice_equals_cstr(name, "c_ulong")) return analyzer->type_u32;
+    if (string_slice_equals_cstr(name, "i64")) return analyzer->type_i64;
+    if (string_slice_equals_cstr(name, "u64")) return analyzer->type_u64;
+    if (string_slice_equals_cstr(name, "f32")) return analyzer->type_f32;
+    if (string_slice_equals_cstr(name, "f64")) return analyzer->type_f64;
     if (string_slice_equals_cstr(name, "comptime_int")) return analyzer->type_comptime_int;
+    if (string_slice_equals_cstr(name, "comptime_float")) return analyzer->type_comptime_float;
+    if (string_slice_equals_cstr(name, "type")) return analyzer->type_type;
     if (string_slice_equals_cstr(name, "anyerror")) return analyzer->type_error_set;
     return NULL;
 }
@@ -434,6 +725,45 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
                                                        type_expr->data.named.name);
                     result = analyzer->type_i32;
                 }
+            }
+            break;
+        }
+        case TYPE_EXPR_QUALIFIED: {
+            SymbolEntry *msym = lookup_symbol(analyzer, type_expr->data.qualified.module_name);
+            if (msym != NULL && msym->kind == SYMBOL_MODULE &&
+                msym->type->kind == SEM_TYPE_MODULE) {
+                SymbolEntry *tsym = lookup_symbol_in_scope(msym->type->data.module_type.module_scope,
+                                                           type_expr->data.qualified.type_name);
+                if (tsym != NULL && tsym->kind == SYMBOL_TYPE && tsym->is_public) {
+                    result = tsym->type;
+                } else {
+                    diagnostic_report_error_with_slice(analyzer->diagnostics,
+                                                       type_expr->location,
+                                                       "unknown or private type in module",
+                                                       type_expr->data.qualified.type_name);
+                    result = analyzer->type_i32;
+                }
+            } else {
+                diagnostic_report_error_with_slice(analyzer->diagnostics,
+                                                   type_expr->location,
+                                                   "unknown module name",
+                                                   type_expr->data.qualified.module_name);
+                result = analyzer->type_i32;
+            }
+            break;
+        }
+        case TYPE_EXPR_CALL: {
+            SymbolEntry *gsym = lookup_symbol(analyzer, type_expr->data.type_call.callee_name);
+            if (gsym != NULL && gsym->kind == SYMBOL_GENERIC_FUNCTION) {
+                result = instantiate_generic_type(analyzer, gsym,
+                                                  type_expr->data.type_call.first_arg,
+                                                  type_expr->location);
+            } else {
+                diagnostic_report_error_with_slice(analyzer->diagnostics,
+                                                   type_expr->location,
+                                                   "unknown generic type constructor",
+                                                   type_expr->data.type_call.callee_name);
+                result = analyzer->type_i32;
             }
             break;
         }
@@ -518,6 +848,61 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
 
             result->align_bytes = max_align;
             result->size_bytes = align_up_u32(offset, max_align);
+            break;
+        }
+        case TYPE_EXPR_UNION: {
+            StructFieldDecl *decl_field;
+            SemanticStructField *tail = NULL;
+            uint32_t_c89 max_payload = 0U;
+            uint32_t_c89 max_align = type_expr->data.union_type.is_tagged_enum ? 4U : 1U;
+            uint32_t_c89 payload_off = type_expr->data.union_type.is_tagged_enum ? 4U : 0U;
+            int32_t_c89 tag_index = 0;
+
+            result = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
+            result->kind = SEM_TYPE_UNION;
+            result->data.union_type.is_extern = type_expr->data.union_type.is_extern;
+            result->data.union_type.is_tagged = type_expr->data.union_type.is_tagged_enum;
+            result->data.union_type.payload_offset = payload_off;
+            if (type_expr->data.union_type.tag_enum_type != NULL) {
+                result->data.union_type.tag_enum_type =
+                    resolve_type_expression(analyzer, type_expr->data.union_type.tag_enum_type);
+            }
+
+            for (decl_field = type_expr->data.union_type.first_field;
+                 decl_field != NULL;
+                 decl_field = decl_field->next) {
+                SemanticType *ftype = resolve_type_expression(analyzer, decl_field->type_expr);
+                SemanticStructField *ufield;
+
+                if (ftype->align_bytes > max_align) {
+                    max_align = ftype->align_bytes;
+                }
+                if (ftype->size_bytes > max_payload) {
+                    max_payload = ftype->size_bytes;
+                }
+
+                ufield = (SemanticStructField *)memory_arena_allocate_zeroed(analyzer->arena,
+                                                                             sizeof(SemanticStructField));
+                ufield->name = decl_field->name;
+                ufield->field_type = ftype;
+                ufield->byte_offset = payload_off;
+                ufield->tag_value = tag_index;
+                tag_index += 1;
+
+                if (tail == NULL) {
+                    result->data.union_type.first_field = ufield;
+                } else {
+                    tail->next = ufield;
+                }
+                tail = ufield;
+                result->data.union_type.field_count += 1U;
+            }
+
+            result->align_bytes = max_align;
+            result->size_bytes = align_up_u32(payload_off + max_payload, max_align);
+            if (result->size_bytes < 4U) {
+                result->size_bytes = 4U;
+            }
             break;
         }
         case TYPE_EXPR_ENUM: {
@@ -631,12 +1016,20 @@ static bool_c89 is_integer_or_comptime(const SemanticType *type) {
 static SemanticStructField *find_struct_field(SemanticType *struct_type, StringSlice name) {
     SemanticStructField *field;
 
-    if (struct_type == NULL || struct_type->kind != SEM_TYPE_STRUCT) {
+    if (struct_type == NULL) {
         return NULL;
     }
-    for (field = struct_type->data.struct_type.first_field; field != NULL; field = field->next) {
-        if (string_slice_equals(field->name, name)) {
-            return field;
+    if (struct_type->kind == SEM_TYPE_STRUCT) {
+        for (field = struct_type->data.struct_type.first_field; field != NULL; field = field->next) {
+            if (string_slice_equals(field->name, name)) {
+                return field;
+            }
+        }
+    } else if (struct_type->kind == SEM_TYPE_UNION) {
+        for (field = struct_type->data.union_type.first_field; field != NULL; field = field->next) {
+            if (string_slice_equals(field->name, name)) {
+                return field;
+            }
         }
     }
     return NULL;
@@ -671,6 +1064,298 @@ static SemanticEnumVariant *find_enum_variant(SemanticType *enum_type, StringSli
 }
 
 /* --------------------------------------------------------------------------
+ * Comptime generic instantiation
+ * -------------------------------------------------------------------------- */
+
+static SemanticType *evaluate_type_arg_expr(SemanticAnalyzer *analyzer, Expression *arg_expr) {
+    if (arg_expr->kind == EXPR_IDENTIFIER) {
+        SemanticType *bt = lookup_builtin_type(analyzer, arg_expr->data.identifier.name);
+        if (bt != NULL) {
+            return bt;
+        }
+        {
+            SymbolEntry *sym = lookup_symbol(analyzer, arg_expr->data.identifier.name);
+            if (sym != NULL && sym->kind == SYMBOL_TYPE) {
+                return sym->type;
+            }
+        }
+    } else if (arg_expr->kind == EXPR_TYPE_LITERAL) {
+        return resolve_type_expression(analyzer, arg_expr->data.type_literal.type_expr);
+    }
+    diagnostic_report_error(analyzer->diagnostics, arg_expr->location,
+                            "expected compile-time type argument");
+    return analyzer->type_i32;
+}
+
+static void append_type_key(char *buf, size_t buf_size, const SemanticType *t) {
+    char tmp[32];
+    if (t == NULL) {
+        strcpy(tmp, "unk");
+    } else if (t->kind == SEM_TYPE_INTEGER) {
+        sprintf(tmp, "%c%lu", t->data.integer.is_signed ? 'i' : 'u',
+                (unsigned long)t->data.integer.bit_width);
+    } else if (t->kind == SEM_TYPE_FLOAT) {
+        sprintf(tmp, "f%lu", (unsigned long)t->data.float_type.bit_width);
+    } else if (t->kind == SEM_TYPE_BOOL) {
+        strcpy(tmp, "bool");
+    } else if (t->kind == SEM_TYPE_VOID) {
+        strcpy(tmp, "void");
+    } else if (t->kind == SEM_TYPE_STRUCT && t->data.struct_type.struct_name.length > 0U) {
+        size_t n = t->data.struct_type.struct_name.length;
+        if (n > 20U) n = 20U;
+        memcpy(tmp, t->data.struct_type.struct_name.data, n);
+        tmp[n] = '\0';
+    } else {
+        sprintf(tmp, "t%u", (unsigned int)t->kind);
+    }
+    if (strlen(buf) + strlen(tmp) + 2U < buf_size) {
+        strcat(buf, "_");
+        strcat(buf, tmp);
+    }
+}
+
+static SemanticType *instantiate_generic_type(SemanticAnalyzer *analyzer,
+                                              SymbolEntry *gen_sym,
+                                              ExpressionListItem *args,
+                                              SourceLocation loc) {
+    Declaration *tmpl = gen_sym->generic_decl;
+    char key_buf[128];
+    ParameterDecl *p;
+    ExpressionListItem *a;
+    GenericInstanceEntry *inst;
+    Declaration *cloned;
+    LexicalScope *saved_scope;
+    Statement *s;
+    SemanticType *result_type = analyzer->type_i32;
+
+    sprintf(key_buf, "%.*s", (int)tmpl->name.length, tmpl->name.data);
+
+    /* Build specialization key */
+    for (p = tmpl->data.function.first_param, a = args;
+         p != NULL && a != NULL;
+         p = p->next, a = a->next) {
+        if (p->is_comptime) {
+            if (p->type_expr->kind == TYPE_EXPR_NAMED &&
+                string_slice_equals_cstr(p->type_expr->data.named.name, "type")) {
+                SemanticType *targ = evaluate_type_arg_expr(analyzer, a->expression);
+                append_type_key(key_buf, sizeof(key_buf), targ);
+            } else {
+                int32_t_c89 cval = 0;
+                char nbuf[24];
+                (void)evaluate_constant_int(analyzer, a->expression, &cval);
+                sprintf(nbuf, "_%ld", (long)cval);
+                if (strlen(key_buf) + strlen(nbuf) + 1U < sizeof(key_buf)) {
+                    strcat(key_buf, nbuf);
+                }
+            }
+        }
+    }
+
+    for (inst = analyzer->first_generic_instance; inst != NULL; inst = inst->next) {
+        if (inst->template_decl == tmpl && strcmp(inst->mangled_key, key_buf) == 0 &&
+            inst->type_result != NULL) {
+            return inst->type_result;
+        }
+    }
+
+    cloned = ast_clone_declaration(analyzer->arena, tmpl);
+    saved_scope = analyzer->current_scope;
+    push_scope(analyzer);
+
+    for (p = cloned->data.function.first_param, a = args;
+         p != NULL && a != NULL;
+         p = p->next, a = a->next) {
+        if (p->is_comptime) {
+            if (p->type_expr->kind == TYPE_EXPR_NAMED &&
+                string_slice_equals_cstr(p->type_expr->data.named.name, "type")) {
+                SemanticType *targ = evaluate_type_arg_expr(analyzer, a->expression);
+                (void)define_symbol(analyzer, SYMBOL_TYPE, p->name, targ,
+                                    BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
+            } else {
+                int32_t_c89 cval = 0;
+                SymbolEntry *csym;
+                (void)evaluate_constant_int(analyzer, a->expression, &cval);
+                csym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE, p->name, analyzer->type_i32,
+                                     BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
+                csym->has_const_int_value = BOOL_TRUE;
+                csym->const_int_value = cval;
+            }
+        }
+    }
+
+    /* Evaluate return statement in type constructor body */
+    if (cloned->data.function.body != NULL &&
+        cloned->data.function.body->kind == STMT_BLOCK) {
+        for (s = cloned->data.function.body->data.block.first_stmt; s != NULL; s = s->next) {
+            if (s->kind == STMT_RETURN && s->data.return_stmt.value != NULL &&
+                s->data.return_stmt.value->kind == EXPR_TYPE_LITERAL) {
+                TypeExpression *te = s->data.return_stmt.value->data.type_literal.type_expr;
+                result_type = resolve_type_expression(analyzer, te);
+                if (te->kind == TYPE_EXPR_STRUCT) {
+                    StringSlice sname;
+                    sname.data = memory_arena_duplicate_string(analyzer->arena, key_buf, strlen(key_buf));
+                    sname.length = strlen(key_buf);
+                    register_struct_methods(analyzer, sname, te, result_type);
+                    /* Analyze newly registered generic struct methods while T is in scope! */
+                    {
+                        SemanticMethodEntry *me;
+                        for (me = result_type->data.struct_type.first_method; me != NULL; me = me->next) {
+                            analyze_function_body(analyzer, me->function_decl);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    } else {
+        diagnostic_report_error(analyzer->diagnostics, loc,
+                                "generic type function must return a type literal");
+    }
+
+    analyzer->current_scope = saved_scope;
+
+    inst = (GenericInstanceEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(GenericInstanceEntry));
+    inst->template_decl = tmpl;
+    inst->mangled_key = memory_arena_duplicate_string(analyzer->arena, key_buf, strlen(key_buf));
+    inst->type_result = result_type;
+    inst->next = analyzer->first_generic_instance;
+    analyzer->first_generic_instance = inst;
+    return result_type;
+}
+
+static SymbolEntry *instantiate_generic_function(SemanticAnalyzer *analyzer,
+                                                 SymbolEntry *gen_sym,
+                                                 ExpressionListItem *args,
+                                                 uint32_t_c89 *out_comptime_mask,
+                                                 SourceLocation loc) {
+    Declaration *tmpl = gen_sym->generic_decl;
+    char key_buf[128];
+    ParameterDecl *p;
+    ExpressionListItem *a;
+    uint32_t_c89 arg_idx = 0U;
+    uint32_t_c89 mask = 0U;
+    GenericInstanceEntry *inst;
+    Declaration *cloned;
+    ParameterDecl *runtime_head = NULL;
+    ParameterDecl *runtime_tail = NULL;
+    uint32_t_c89 runtime_count = 0U;
+    LexicalScope *saved_scope;
+    SemanticType *saved_ret;
+    int32_t_c89 saved_locals;
+    uint32_t_c89 saved_loop;
+    LabelAnalysisEntry *saved_label;
+    SemanticType *fn_type;
+    SymbolEntry *fsym;
+
+    (void)loc;
+    sprintf(key_buf, "%.*s", (int)tmpl->name.length, tmpl->name.data);
+
+    for (p = tmpl->data.function.first_param, a = args;
+         p != NULL && a != NULL;
+         p = p->next, a = a->next, arg_idx += 1U) {
+        if (p->is_comptime) {
+            mask |= (1U << arg_idx);
+            if (p->type_expr->kind == TYPE_EXPR_NAMED &&
+                string_slice_equals_cstr(p->type_expr->data.named.name, "type")) {
+                SemanticType *targ = evaluate_type_arg_expr(analyzer, a->expression);
+                append_type_key(key_buf, sizeof(key_buf), targ);
+            } else {
+                int32_t_c89 cval = 0;
+                char nbuf[24];
+                (void)evaluate_constant_int(analyzer, a->expression, &cval);
+                sprintf(nbuf, "_%ld", (long)cval);
+                if (strlen(key_buf) + strlen(nbuf) + 1U < sizeof(key_buf)) {
+                    strcat(key_buf, nbuf);
+                }
+            }
+        }
+    }
+    *out_comptime_mask = mask;
+
+    for (inst = analyzer->first_generic_instance; inst != NULL; inst = inst->next) {
+        if (inst->template_decl == tmpl && strcmp(inst->mangled_key, key_buf) == 0 &&
+            inst->function_symbol != NULL) {
+            return inst->function_symbol;
+        }
+    }
+
+    cloned = ast_clone_declaration(analyzer->arena, tmpl);
+    cloned->emitted_name.data = memory_arena_duplicate_string(analyzer->arena, key_buf, strlen(key_buf));
+    cloned->emitted_name.length = strlen(key_buf);
+    cloned->data.function.has_comptime_params = BOOL_FALSE;
+
+    saved_scope = analyzer->current_scope;
+    saved_ret = analyzer->current_return_type;
+    saved_locals = analyzer->current_local_bytes;
+    saved_loop = analyzer->loop_depth;
+    saved_label = analyzer->current_label;
+
+    analyzer->current_scope = analyzer->global_scope;
+    push_scope(analyzer);
+
+    /* Bind comptime parameters and strip them from runtime parameter list */
+    for (p = cloned->data.function.first_param, a = args;
+         p != NULL;
+         a = (a != NULL) ? a->next : NULL) {
+        ParameterDecl *next_p = p->next;
+        p->next = NULL;
+        if (p->is_comptime) {
+            if (a != NULL && p->type_expr->kind == TYPE_EXPR_NAMED &&
+                string_slice_equals_cstr(p->type_expr->data.named.name, "type")) {
+                SemanticType *targ = evaluate_type_arg_expr(analyzer, a->expression);
+                (void)define_symbol(analyzer, SYMBOL_TYPE, p->name, targ,
+                                    BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
+            } else if (a != NULL) {
+                int32_t_c89 cval = 0;
+                SymbolEntry *csym;
+                (void)evaluate_constant_int(analyzer, a->expression, &cval);
+                csym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE, p->name, analyzer->type_i32,
+                                     BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
+                csym->has_const_int_value = BOOL_TRUE;
+                csym->const_int_value = cval;
+            }
+        } else {
+            if (runtime_tail == NULL) {
+                runtime_head = p;
+            } else {
+                runtime_tail->next = p;
+            }
+            runtime_tail = p;
+            runtime_count += 1U;
+        }
+        p = next_p;
+    }
+    cloned->data.function.first_param = runtime_head;
+    cloned->data.function.param_count = runtime_count;
+
+    fn_type = build_function_signature_type(analyzer, cloned);
+    fsym = (SymbolEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SymbolEntry));
+    fsym->kind = SYMBOL_FUNCTION;
+    fsym->name = cloned->name;
+    fsym->emitted_name = cloned->emitted_name;
+    fsym->type = fn_type;
+    fsym->is_const = BOOL_TRUE;
+    cloned->resolved_symbol = fsym;
+
+    analyze_function_body(analyzer, cloned);
+    queue_extra_declaration(analyzer, cloned);
+
+    analyzer->current_scope = saved_scope;
+    analyzer->current_return_type = saved_ret;
+    analyzer->current_local_bytes = saved_locals;
+    analyzer->loop_depth = saved_loop;
+    analyzer->current_label = saved_label;
+
+    inst = (GenericInstanceEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(GenericInstanceEntry));
+    inst->template_decl = tmpl;
+    inst->mangled_key = memory_arena_duplicate_string(analyzer->arena, key_buf, strlen(key_buf));
+    inst->function_symbol = fsym;
+    inst->next = analyzer->first_generic_instance;
+    analyzer->first_generic_instance = inst;
+    return fsym;
+}
+
+/* --------------------------------------------------------------------------
  * Expression analysis
  * -------------------------------------------------------------------------- */
 
@@ -680,6 +1365,17 @@ static SemanticType *analyze_builtin_call(SemanticAnalyzer *analyzer,
     StringSlice name = expr->data.builtin_call.builtin_name;
     ExpressionListItem *arg1 = expr->data.builtin_call.first_arg;
     ExpressionListItem *arg2 = (arg1 != NULL) ? arg1->next : NULL;
+
+    if (string_slice_equals_cstr(name, "@import")) {
+        if (arg1 != NULL && arg1->expression->kind == EXPR_STRING_LITERAL) {
+            return load_imported_module(analyzer,
+                                        arg1->expression->data.string_literal.bytes,
+                                        expr->location);
+        }
+        diagnostic_report_error(analyzer->diagnostics, expr->location,
+                                "@import requires a string literal path");
+        return analyzer->type_void;
+    }
 
     if (string_slice_equals_cstr(name, "@as")) {
         SemanticType *target_type = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
@@ -697,6 +1393,25 @@ static SemanticType *analyze_builtin_call(SemanticAnalyzer *analyzer,
         return (expected_type != NULL && is_integer_or_comptime(expected_type))
                    ? expected_type
                    : analyzer->type_u32;
+    }
+
+    if (string_slice_equals_cstr(name, "@floatFromInt") ||
+        string_slice_equals_cstr(name, "@floatCast")) {
+        if (arg1 != NULL) {
+            (void)analyze_expression(analyzer, arg1->expression, NULL);
+        }
+        return (expected_type != NULL && expected_type->kind == SEM_TYPE_FLOAT)
+                   ? expected_type
+                   : analyzer->type_f64;
+    }
+
+    if (string_slice_equals_cstr(name, "@intFromFloat")) {
+        if (arg1 != NULL) {
+            (void)analyze_expression(analyzer, arg1->expression, NULL);
+        }
+        return (expected_type != NULL && expected_type->kind == SEM_TYPE_INTEGER)
+                   ? expected_type
+                   : analyzer->type_i32;
     }
 
     if (string_slice_equals_cstr(name, "@intCast") ||
@@ -786,8 +1501,18 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
         case EXPR_INTEGER_LITERAL:
             if (inner_expected != NULL && inner_expected->kind == SEM_TYPE_INTEGER) {
                 result = inner_expected;
+            } else if (expr->data.integer_literal.value_hi != 0U) {
+                result = analyzer->type_i64;
             } else {
                 result = analyzer->type_comptime_int;
+            }
+            break;
+
+        case EXPR_FLOAT_LITERAL:
+            if (inner_expected != NULL && inner_expected->kind == SEM_TYPE_FLOAT) {
+                result = inner_expected;
+            } else {
+                result = analyzer->type_f64;
             }
             break;
 
@@ -825,13 +1550,23 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             result = analyzer->type_error_set;
             break;
 
+        case EXPR_TYPE_LITERAL:
+            (void)resolve_type_expression(analyzer, expr->data.type_literal.type_expr);
+            result = analyzer->type_type;
+            break;
+
         case EXPR_IDENTIFIER: {
             SymbolEntry *sym = lookup_symbol(analyzer, expr->data.identifier.name);
             if (sym == NULL) {
-                diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
-                                                   "undeclared identifier",
-                                                   expr->data.identifier.name);
-                result = analyzer->type_i32;
+                SemanticType *bt = lookup_builtin_type(analyzer, expr->data.identifier.name);
+                if (bt != NULL) {
+                    result = analyzer->type_type;
+                } else {
+                    diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
+                                                       "undeclared identifier",
+                                                       expr->data.identifier.name);
+                    result = analyzer->type_i32;
+                }
             } else {
                 expr->data.identifier.resolved_symbol = sym;
                 result = sym->type;
@@ -851,9 +1586,21 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                                                        expr->data.enum_literal.name);
                     result = inner_expected;
                 }
+            } else if (inner_expected != NULL && inner_expected->kind == SEM_TYPE_UNION &&
+                       inner_expected->data.union_type.is_tagged) {
+                SemanticStructField *uf = find_struct_field(inner_expected, expr->data.enum_literal.name);
+                if (uf != NULL) {
+                    expr->data.enum_literal.resolved_value = uf->tag_value;
+                    result = analyzer->type_i32;
+                } else {
+                    diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
+                                                       "unknown tagged union variant",
+                                                       expr->data.enum_literal.name);
+                    result = analyzer->type_i32;
+                }
             } else {
                 diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
-                                                   "enum literal requires known enum result type",
+                                                   "enum literal requires known enum or tagged union type",
                                                    expr->data.enum_literal.name);
                 result = analyzer->type_i32;
             }
@@ -896,9 +1643,11 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 SemanticType *rt = analyze_expression(analyzer, expr->data.binary.right,
                                                       (lt->kind != SEM_TYPE_COMPTIME_INT) ? lt : inner_expected);
                 if (lt->kind == SEM_TYPE_COMPTIME_INT && rt->kind == SEM_TYPE_INTEGER) {
+                    expr->data.binary.left->resolved_type = rt;
                     result = rt;
                 } else if (lt->kind == SEM_TYPE_COMPTIME_INT && inner_expected != NULL &&
                            inner_expected->kind == SEM_TYPE_INTEGER) {
+                    expr->data.binary.left->resolved_type = inner_expected;
                     result = inner_expected;
                 } else {
                     result = lt;
@@ -914,7 +1663,32 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             SemanticParamType *param = NULL;
             uint32_t_c89 expected_args;
 
-            /* Check for struct method call: receiver.method(args) or Type.method(args) */
+            /* Check for generic function call: max(i32, a, b) */
+            if (expr->data.call.callee->kind == EXPR_IDENTIFIER) {
+                SymbolEntry *csym = lookup_symbol(analyzer, expr->data.call.callee->data.identifier.name);
+                if (csym != NULL && csym->kind == SYMBOL_GENERIC_FUNCTION) {
+                    uint32_t_c89 cmask = 0U;
+                    SymbolEntry *spec = instantiate_generic_function(analyzer, csym,
+                                                                     expr->data.call.first_arg,
+                                                                     &cmask, expr->location);
+                    uint32_t_c89 aidx = 0U;
+                    expr->data.call.resolved_method = spec;
+                    expr->data.call.comptime_arg_mask = cmask;
+                    fn_type = spec->type;
+                    param = fn_type->data.function.first_param;
+                    for (arg = expr->data.call.first_arg; arg != NULL; arg = arg->next, aidx += 1U) {
+                        if ((cmask & (1U << aidx)) == 0U) {
+                            SemanticType *ptype = (param != NULL) ? param->param_type : NULL;
+                            (void)analyze_expression(analyzer, arg->expression, ptype);
+                            if (param != NULL) param = param->next;
+                        }
+                    }
+                    result = fn_type->data.function.return_type;
+                    break;
+                }
+            }
+
+            /* Check for module function or struct method call: mod.func(...) / obj.method(...) */
             if (expr->data.call.callee->kind == EXPR_FIELD_ACCESS) {
                 Expression *fa = expr->data.call.callee;
                 SemanticType *base_type = NULL;
@@ -922,18 +1696,47 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
 
                 if (fa->data.field_access.base->kind == EXPR_IDENTIFIER) {
                     SymbolEntry *bsym = lookup_symbol(analyzer, fa->data.field_access.base->data.identifier.name);
-                    if (bsym != NULL && bsym->kind == SYMBOL_TYPE && bsym->type->kind == SEM_TYPE_STRUCT) {
+                    if (bsym != NULL && bsym->kind == SYMBOL_MODULE &&
+                        bsym->type->kind == SEM_TYPE_MODULE) {
+                        SymbolEntry *msym = lookup_symbol_in_scope(bsym->type->data.module_type.module_scope,
+                                                                   fa->data.field_access.field_name);
+                        if (msym != NULL && msym->is_public && msym->kind == SYMBOL_FUNCTION) {
+                            fn_type = msym->type;
+                            fa->data.field_access.resolved_method = msym;
+                            fa->resolved_type = fn_type;
+                            expr->data.call.resolved_method = msym;
+                        } else if (msym != NULL && msym->is_public && msym->kind == SYMBOL_GENERIC_FUNCTION) {
+                            uint32_t_c89 cmask = 0U;
+                            SymbolEntry *spec = instantiate_generic_function(analyzer, msym,
+                                                                             expr->data.call.first_arg,
+                                                                             &cmask, expr->location);
+                            uint32_t_c89 aidx = 0U;
+                            expr->data.call.resolved_method = spec;
+                            expr->data.call.comptime_arg_mask = cmask;
+                            fn_type = spec->type;
+                            param = fn_type->data.function.first_param;
+                            for (arg = expr->data.call.first_arg; arg != NULL; arg = arg->next, aidx += 1U) {
+                                if ((cmask & (1U << aidx)) == 0U) {
+                                    SemanticType *ptype = (param != NULL) ? param->param_type : NULL;
+                                    (void)analyze_expression(analyzer, arg->expression, ptype);
+                                    if (param != NULL) param = param->next;
+                                }
+                            }
+                            result = fn_type->data.function.return_type;
+                            break;
+                        }
+                    } else if (bsym != NULL && bsym->kind == SYMBOL_TYPE && bsym->type->kind == SEM_TYPE_STRUCT) {
                         base_type = bsym->type;
                         is_type_receiver = BOOL_TRUE;
                         fa->data.field_access.base->data.identifier.resolved_symbol = bsym;
                         fa->data.field_access.base->resolved_type = bsym->type;
                     }
                 }
-                if (base_type == NULL) {
+                if (fn_type == NULL && base_type == NULL) {
                     base_type = analyze_expression(analyzer, fa->data.field_access.base, NULL);
                 }
 
-                {
+                if (fn_type == NULL) {
                     SemanticType *struct_type = base_type;
                     if (struct_type != NULL && struct_type->kind == SEM_TYPE_POINTER &&
                         struct_type->data.pointer.element_type->kind == SEM_TYPE_STRUCT) {
@@ -973,11 +1776,9 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             if (fn_type != NULL && fn_type->kind == SEM_TYPE_FUNCTION) {
                 param = fn_type->data.function.first_param;
                 expected_args = fn_type->data.function.param_count;
-                if (expr->data.call.is_method_call) {
-                    if (expected_args > 0U) {
-                        expected_args -= 1U;
-                        param = (param != NULL) ? param->next : NULL;
-                    }
+                if (expr->data.call.is_method_call && expected_args > 0U) {
+                    expected_args -= 1U;
+                    param = (param != NULL) ? param->next : NULL;
                 }
                 if (expr->data.call.arg_count != expected_args) {
                     diagnostic_report_error(analyzer->diagnostics, expr->location,
@@ -1131,6 +1932,25 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             SemanticType *base_type;
             if (expr->data.field_access.base->kind == EXPR_IDENTIFIER) {
                 SymbolEntry *sym = lookup_symbol(analyzer, expr->data.field_access.base->data.identifier.name);
+                if (sym != NULL && sym->kind == SYMBOL_MODULE &&
+                    sym->type->kind == SEM_TYPE_MODULE) {
+                    SymbolEntry *msym = lookup_symbol_in_scope(sym->type->data.module_type.module_scope,
+                                                               expr->data.field_access.field_name);
+                    if (msym != NULL && msym->is_public) {
+                        if (msym->kind == SYMBOL_FUNCTION) {
+                            expr->data.field_access.resolved_method = msym;
+                        } else {
+                            expr->data.field_access.resolved_module_symbol = msym;
+                        }
+                        result = msym->type;
+                        break;
+                    }
+                    diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
+                                                       "unknown or private symbol in module",
+                                                       expr->data.field_access.field_name);
+                    result = analyzer->type_i32;
+                    break;
+                }
                 if (sym != NULL && sym->kind == SYMBOL_TYPE && sym->type->kind == SEM_TYPE_ENUM) {
                     SemanticEnumVariant *var = find_enum_variant(sym->type, expr->data.field_access.field_name);
                     expr->data.field_access.base->data.identifier.resolved_symbol = sym;
@@ -1158,18 +1978,19 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
 
             base_type = analyze_expression(analyzer, expr->data.field_access.base, NULL);
             if (base_type->kind == SEM_TYPE_POINTER &&
-                base_type->data.pointer.element_type->kind == SEM_TYPE_STRUCT) {
+                (base_type->data.pointer.element_type->kind == SEM_TYPE_STRUCT ||
+                 base_type->data.pointer.element_type->kind == SEM_TYPE_UNION)) {
                 base_type = base_type->data.pointer.element_type;
             }
 
-            if (base_type->kind == SEM_TYPE_STRUCT) {
+            if (base_type->kind == SEM_TYPE_STRUCT || base_type->kind == SEM_TYPE_UNION) {
                 SemanticStructField *field = find_struct_field(base_type, expr->data.field_access.field_name);
                 if (field != NULL) {
                     expr->data.field_access.resolved_offset = (int32_t_c89)field->byte_offset;
                     result = field->field_type;
                 } else {
                     diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
-                                                       "unknown struct field",
+                                                       "unknown struct/union field",
                                                        expr->data.field_access.field_name);
                     result = analyzer->type_i32;
                 }
@@ -1215,12 +2036,37 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
 
             for (prong = expr->data.switch_expr.first_prong; prong != NULL; prong = prong->next) {
                 SwitchCaseItem *citem;
+                SemanticType *capture_payload_type = subj_type;
+
                 for (citem = prong->first_case; citem != NULL; citem = citem->next) {
                     (void)analyze_expression(analyzer, citem->low_expr, subj_type);
                     if (citem->high_expr != NULL) {
                         (void)analyze_expression(analyzer, citem->high_expr, subj_type);
                     }
+                    if (subj_type->kind == SEM_TYPE_UNION &&
+                        citem->low_expr->kind == EXPR_ENUM_LITERAL) {
+                        SemanticStructField *uf = find_struct_field(subj_type, citem->low_expr->data.enum_literal.name);
+                        if (uf != NULL) {
+                            capture_payload_type = uf->field_type;
+                        }
+                    }
                 }
+
+                if (prong->has_capture) {
+                    SemanticType *cap_t = prong->capture_is_ptr
+                                              ? make_pointer_type(analyzer->arena, POINTER_SINGLE,
+                                                                  BOOL_FALSE, BOOL_FALSE, capture_payload_type)
+                                              : capture_payload_type;
+                    SymbolEntry *csym;
+                    push_scope(analyzer);
+                    csym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE,
+                                         prong->capture_name, cap_t,
+                                         BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL,
+                                         prong->location);
+                    csym->stack_offset = allocate_local_storage(analyzer, cap_t);
+                    prong->capture_symbol = csym;
+                }
+
                 if (prong->result_stmt != NULL) {
                     analyze_statement(analyzer, prong->result_stmt);
                 } else if (prong->result_expr != NULL) {
@@ -1230,8 +2076,27 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                         have_expr_result = BOOL_TRUE;
                     }
                 }
+
+                if (prong->has_capture) {
+                    pop_scope(analyzer);
+                }
             }
             result = have_expr_result ? prong_result : analyzer->type_void;
+            break;
+        }
+
+        case EXPR_LABELED_BLOCK: {
+            LabelAnalysisEntry lentry;
+            lentry.label = expr->data.labeled_block.label;
+            lentry.is_block = BOOL_TRUE;
+            lentry.result_type = (inner_expected != NULL) ? inner_expected : analyzer->type_void;
+            lentry.parent = analyzer->current_label;
+            analyzer->current_label = &lentry;
+
+            analyze_statement(analyzer, expr->data.labeled_block.body);
+
+            analyzer->current_label = lentry.parent;
+            result = lentry.result_type;
             break;
         }
 
@@ -1245,16 +2110,16 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 stype = inner_expected;
             }
 
-            if (stype == NULL || stype->kind != SEM_TYPE_STRUCT) {
+            if (stype == NULL || (stype->kind != SEM_TYPE_STRUCT && stype->kind != SEM_TYPE_UNION)) {
                 diagnostic_report_error(analyzer->diagnostics, expr->location,
-                                        "struct initializer requires a struct type");
+                                        "struct/union initializer requires a struct or union type");
                 result = analyzer->type_i32;
             } else {
                 for (init = expr->data.struct_init.first_field; init != NULL; init = init->next) {
                     SemanticStructField *field = find_struct_field(stype, init->field_name);
                     if (field == NULL) {
                         diagnostic_report_error_with_slice(analyzer->diagnostics, init->location,
-                                                           "unknown field in struct initializer",
+                                                           "unknown field in struct/union initializer",
                                                            init->field_name);
                     } else {
                         (void)analyze_expression(analyzer, init->value, field->field_type);
@@ -1298,6 +2163,16 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
  * Statement analysis
  * -------------------------------------------------------------------------- */
 
+static LabelAnalysisEntry *find_label_entry(SemanticAnalyzer *analyzer, StringSlice label) {
+    LabelAnalysisEntry *curr;
+    for (curr = analyzer->current_label; curr != NULL; curr = curr->parent) {
+        if (string_slice_equals(curr->label, label)) {
+            return curr;
+        }
+    }
+    return NULL;
+}
+
 static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
     if (stmt == NULL) {
         return;
@@ -1306,11 +2181,24 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
     switch (stmt->kind) {
         case STMT_BLOCK: {
             Statement *curr;
+            LabelAnalysisEntry lentry;
+            bool_c89 has_label = (stmt->data.block.label.length > 0U);
+
+            if (has_label) {
+                lentry.label = stmt->data.block.label;
+                lentry.is_block = BOOL_TRUE;
+                lentry.result_type = analyzer->type_void;
+                lentry.parent = analyzer->current_label;
+                analyzer->current_label = &lentry;
+            }
             push_scope(analyzer);
             for (curr = stmt->data.block.first_stmt; curr != NULL; curr = curr->next) {
                 analyze_statement(analyzer, curr);
             }
             pop_scope(analyzer);
+            if (has_label) {
+                analyzer->current_label = lentry.parent;
+            }
             break;
         }
 
@@ -1402,6 +2290,16 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
         case STMT_WHILE: {
             SemanticType *cond_type = analyze_expression(analyzer, stmt->data.while_stmt.condition,
                                                          stmt->data.while_stmt.has_capture ? NULL : analyzer->type_bool);
+            LabelAnalysisEntry lentry;
+            bool_c89 has_label = (stmt->data.while_stmt.label.length > 0U);
+
+            if (has_label) {
+                lentry.label = stmt->data.while_stmt.label;
+                lentry.is_block = BOOL_FALSE;
+                lentry.result_type = analyzer->type_void;
+                lentry.parent = analyzer->current_label;
+                analyzer->current_label = &lentry;
+            }
             analyzer->loop_depth += 1U;
             if (stmt->data.while_stmt.has_capture) {
                 SemanticType *cap_type = (cond_type->kind == SEM_TYPE_OPTIONAL)
@@ -1427,11 +2325,16 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
                 }
             }
             analyzer->loop_depth -= 1U;
+            if (has_label) {
+                analyzer->current_label = lentry.parent;
+            }
             break;
         }
 
         case STMT_FOR: {
             SemanticType *elem_type = analyzer->type_u32;
+            LabelAnalysisEntry lentry;
+            bool_c89 has_label = (stmt->data.for_stmt.label.length > 0U);
 
             if (stmt->data.for_stmt.is_range) {
                 (void)analyze_expression(analyzer, stmt->data.for_stmt.iterable, analyzer->type_u32);
@@ -1456,6 +2359,14 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             stmt->data.for_stmt.loop_counter_offset = allocate_raw_word(analyzer);
             stmt->data.for_stmt.loop_limit_offset = allocate_raw_word(analyzer);
             stmt->data.for_stmt.loop_ptr_offset = allocate_raw_word(analyzer);
+
+            if (has_label) {
+                lentry.label = stmt->data.for_stmt.label;
+                lentry.is_block = BOOL_FALSE;
+                lentry.result_type = analyzer->type_void;
+                lentry.parent = analyzer->current_label;
+                analyzer->current_label = &lentry;
+            }
 
             push_scope(analyzer);
             if (!string_slice_equals_cstr(stmt->data.for_stmt.elem_capture, "_")) {
@@ -1484,6 +2395,10 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             analyze_statement(analyzer, stmt->data.for_stmt.body);
             analyzer->loop_depth -= 1U;
             pop_scope(analyzer);
+
+            if (has_label) {
+                analyzer->current_label = lentry.parent;
+            }
             break;
         }
 
@@ -1494,11 +2409,40 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             }
             break;
 
-        case STMT_BREAK:
-        case STMT_CONTINUE:
-            if (analyzer->loop_depth == 0U) {
+        case STMT_BREAK: {
+            if (stmt->data.break_stmt.target_label.length > 0U) {
+                LabelAnalysisEntry *le = find_label_entry(analyzer, stmt->data.break_stmt.target_label);
+                if (le == NULL) {
+                    diagnostic_report_error_with_slice(analyzer->diagnostics, stmt->location,
+                                                       "unknown break label",
+                                                       stmt->data.break_stmt.target_label);
+                } else if (stmt->data.break_stmt.value != NULL) {
+                    SemanticType *vt = analyze_expression(analyzer, stmt->data.break_stmt.value,
+                                                          (le->result_type->kind != SEM_TYPE_VOID)
+                                                              ? le->result_type
+                                                              : NULL);
+                    if (le->result_type->kind == SEM_TYPE_VOID ||
+                        le->result_type->kind == SEM_TYPE_COMPTIME_INT) {
+                        le->result_type = (vt->kind == SEM_TYPE_COMPTIME_INT) ? analyzer->type_i32 : vt;
+                    }
+                }
+            } else if (analyzer->loop_depth == 0U) {
                 diagnostic_report_error(analyzer->diagnostics, stmt->location,
-                                        "break/continue statement outside of loop");
+                                        "break statement outside of loop");
+            }
+            break;
+        }
+
+        case STMT_CONTINUE:
+            if (stmt->data.continue_stmt.target_label.length > 0U) {
+                if (find_label_entry(analyzer, stmt->data.continue_stmt.target_label) == NULL) {
+                    diagnostic_report_error_with_slice(analyzer->diagnostics, stmt->location,
+                                                       "unknown continue label",
+                                                       stmt->data.continue_stmt.target_label);
+                }
+            } else if (analyzer->loop_depth == 0U) {
+                diagnostic_report_error(analyzer->diagnostics, stmt->location,
+                                        "continue statement outside of loop");
             }
             break;
 
@@ -1515,15 +2459,18 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
 
 static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl) {
     ParameterDecl *param;
-    uint32_t_c89 reg_index = 0U;
+    uint32_t_c89 gpr_index = 0U;
+    uint32_t_c89 fpr_index = 0U;
 
-    if (decl->data.function.body == NULL) {
+    if (decl->data.function.body == NULL || decl->data.function.body_analyzed) {
         return;
     }
+    decl->data.function.body_analyzed = BOOL_TRUE;
 
     analyzer->current_return_type = decl->resolved_symbol->type->data.function.return_type;
     analyzer->current_local_bytes = 0;
     analyzer->loop_depth = 0U;
+    analyzer->current_label = NULL;
 
     push_scope(analyzer);
 
@@ -1537,16 +2484,22 @@ static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl)
                                           BOOL_FALSE,
                                           LINKAGE_INTERNAL,
                                           param->location);
-        psym->param_index = reg_index;
         psym->stack_offset = allocate_local_storage(analyzer, ptype);
         param->resolved_symbol = psym;
-        /* Two-word types (slices, non-ptr optionals, error unions) occupy 2 register slots */
-        if (ptype->kind == SEM_TYPE_SLICE ||
-            ptype->kind == SEM_TYPE_ERROR_UNION ||
-            (ptype->kind == SEM_TYPE_OPTIONAL && !ptype->data.optional_type.is_null_pointer_opt)) {
-            reg_index += 2U;
+
+        if (ptype->kind == SEM_TYPE_FLOAT) {
+            psym->param_index = fpr_index;
+            fpr_index += 1U;
+            gpr_index += (ptype->data.float_type.bit_width == 64U) ? 2U : 1U;
+        } else if (ptype->kind == SEM_TYPE_SLICE ||
+                   ptype->kind == SEM_TYPE_ERROR_UNION ||
+                   (ptype->kind == SEM_TYPE_INTEGER && ptype->data.integer.bit_width == 64U) ||
+                   (ptype->kind == SEM_TYPE_OPTIONAL && !ptype->data.optional_type.is_null_pointer_opt)) {
+            psym->param_index = gpr_index;
+            gpr_index += 2U;
         } else {
-            reg_index += 1U;
+            psym->param_index = gpr_index;
+            gpr_index += 1U;
         }
     }
 
@@ -1566,13 +2519,14 @@ static void register_struct_methods(SemanticAnalyzer *analyzer,
 
     struct_type->data.struct_type.struct_name = struct_name;
 
-    for (member = type_expr->data.struct_type.first_decl; member != NULL; member = member->next) {
+    for (member = type_expr->data.struct_type.first_decl; member != NULL; ) {
+        Declaration *next_member = member->next;
         if (member->kind == DECL_FUNCTION) {
             SemanticType *fn_type = build_function_signature_type(analyzer, member);
             SymbolEntry *sym;
             SemanticMethodEntry *mentry;
 
-            member->emitted_name = mangle_method_name(analyzer->arena, struct_name, member->name);
+            member->emitted_name = mangle_two_names(analyzer->arena, struct_name, member->name);
 
             sym = (SymbolEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SymbolEntry));
             sym->kind = SYMBOL_FUNCTION;
@@ -1598,14 +2552,9 @@ static void register_struct_methods(SemanticAnalyzer *analyzer,
             }
             mtail = mentry;
 
-            /* Queue method declaration for body analysis and code emission */
-            if (analyzer->first_method_decl == NULL) {
-                analyzer->first_method_decl = member;
-            } else {
-                analyzer->last_method_decl->next = member;
-            }
-            analyzer->last_method_decl = member;
+            queue_extra_declaration(analyzer, member);
         }
+        member = next_member;
     }
 }
 
@@ -1618,45 +2567,70 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
     Declaration *decl;
     Declaration *last_decl = NULL;
 
-    /* Pass 1a: Register top-level type aliases first */
+    analyzer->current_file_path = unit->file_path;
+
+    /* Pass 1a: Register @import modules, generic functions, and type aliases */
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
         last_decl = decl;
-        if (decl->kind == DECL_TYPE_ALIAS) {
-            SemanticType *type = resolve_type_expression(analyzer, decl->data.type_alias.aliased_type);
-            decl->resolved_symbol = define_symbol(analyzer,
-                                                  SYMBOL_TYPE,
-                                                  decl->name,
-                                                  type,
-                                                  BOOL_TRUE,
-                                                  decl->is_public,
-                                                  decl->linkage,
-                                                  decl->location);
+        if (decl->kind == DECL_FUNCTION && decl->data.function.has_comptime_params) {
+            SymbolEntry *gsym = define_symbol(analyzer, SYMBOL_GENERIC_FUNCTION, decl->name,
+                                              analyzer->type_type, BOOL_TRUE, decl->is_public,
+                                              decl->linkage, decl->location);
+            gsym->generic_decl = decl;
+            decl->resolved_symbol = gsym;
+        } else if (decl->kind == DECL_VARIABLE && decl->data.variable.is_const &&
+                   decl->data.variable.initializer != NULL &&
+                   decl->data.variable.initializer->kind == EXPR_BUILTIN_CALL &&
+                   string_slice_equals_cstr(decl->data.variable.initializer->data.builtin_call.builtin_name, "@import")) {
+            SemanticType *mtype = analyze_expression(analyzer, decl->data.variable.initializer, NULL);
+            decl->resolved_symbol = define_symbol(analyzer, SYMBOL_MODULE, decl->name, mtype,
+                                                  BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
         }
     }
 
-    /* Pass 1b: Register struct methods (now that all struct types are known) */
+    /* Pass 1b: Register top-level type aliases (including generic type instantiations const P = Pair(i32);) */
+    for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_TYPE_ALIAS) {
+            SemanticType *type = resolve_type_expression(analyzer, decl->data.type_alias.aliased_type);
+            decl->resolved_symbol = define_symbol(analyzer, SYMBOL_TYPE, decl->name, type,
+                                                  BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+        } else if (decl->kind == DECL_VARIABLE && decl->data.variable.is_const &&
+                   decl->resolved_symbol == NULL &&
+                   decl->data.variable.initializer != NULL &&
+                   decl->data.variable.initializer->kind == EXPR_CALL &&
+                   decl->data.variable.initializer->data.call.callee->kind == EXPR_IDENTIFIER) {
+            SymbolEntry *gsym = lookup_symbol(analyzer, decl->data.variable.initializer->data.call.callee->data.identifier.name);
+            if (gsym != NULL && gsym->kind == SYMBOL_GENERIC_FUNCTION &&
+                gsym->generic_decl->data.function.return_type->kind == TYPE_EXPR_NAMED &&
+                string_slice_equals_cstr(gsym->generic_decl->data.function.return_type->data.named.name, "type")) {
+                SemanticType *gtype = instantiate_generic_type(analyzer, gsym,
+                                                               decl->data.variable.initializer->data.call.first_arg,
+                                                               decl->location);
+                decl->resolved_symbol = define_symbol(analyzer, SYMBOL_TYPE, decl->name, gtype,
+                                                      BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+            }
+        }
+    }
+
+    /* Pass 1c: Register struct methods */
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
         if (decl->kind == DECL_TYPE_ALIAS &&
             decl->data.type_alias.aliased_type->kind == TYPE_EXPR_STRUCT) {
-            register_struct_methods(analyzer,
-                                    decl->name,
+            register_struct_methods(analyzer, decl->name,
                                     decl->data.type_alias.aliased_type,
                                     decl->resolved_symbol->type);
         }
     }
 
-    /* Pass 1c: Register top-level functions and global variables */
+    /* Pass 1d: Register non-generic functions and global variables */
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->resolved_symbol != NULL) {
+            continue;
+        }
         if (decl->kind == DECL_FUNCTION) {
             SemanticType *fn_type = build_function_signature_type(analyzer, decl);
-            decl->resolved_symbol = define_symbol(analyzer,
-                                                  SYMBOL_FUNCTION,
-                                                  decl->name,
-                                                  fn_type,
-                                                  BOOL_TRUE,
-                                                  decl->is_public,
-                                                  decl->linkage,
-                                                  decl->location);
+            decl->resolved_symbol = define_symbol(analyzer, SYMBOL_FUNCTION, decl->name, fn_type,
+                                                  BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
         } else if (decl->kind == DECL_VARIABLE) {
             SemanticType *vtype = NULL;
             SemanticType *itype = NULL;
@@ -1672,14 +2646,8 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
                 vtype = (itype != NULL && itype->kind != SEM_TYPE_COMPTIME_INT) ? itype : analyzer->type_i32;
             }
 
-            sym = define_symbol(analyzer,
-                                SYMBOL_GLOBAL_VARIABLE,
-                                decl->name,
-                                vtype,
-                                decl->data.variable.is_const,
-                                decl->is_public,
-                                decl->linkage,
-                                decl->location);
+            sym = define_symbol(analyzer, SYMBOL_GLOBAL_VARIABLE, decl->name, vtype,
+                                decl->data.variable.is_const, decl->is_public, decl->linkage, decl->location);
             if (decl->data.variable.is_const && decl->data.variable.initializer != NULL) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, decl->data.variable.initializer, &cval)) {
@@ -1691,19 +2659,27 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
         }
     }
 
-    /* Append struct methods to translation unit declaration list for emission */
-    if (analyzer->first_method_decl != NULL) {
-        if (last_decl != NULL) {
-            last_decl->next = analyzer->first_method_decl;
-        } else {
-            unit->first_decl = analyzer->first_method_decl;
+    /* Pass 2: Analyze all top-level and struct method bodies */
+    for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_FUNCTION && !decl->data.function.has_comptime_params &&
+            decl->data.function.body != NULL) {
+            analyze_function_body(analyzer, decl);
+        }
+    }
+    for (decl = analyzer->first_extra_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_FUNCTION && !decl->data.function.has_comptime_params &&
+            decl->data.function.body != NULL && !decl->data.function.body_analyzed &&
+            decl->resolved_symbol != NULL) {
+            analyze_function_body(analyzer, decl);
         }
     }
 
-    /* Pass 2: Analyze all function bodies (top-level + struct methods) */
-    for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
-        if (decl->kind == DECL_FUNCTION && decl->data.function.body != NULL) {
-            analyze_function_body(analyzer, decl);
+    /* Append all extra declarations (struct methods, imported modules, generic instances) to unit */
+    if (analyzer->first_extra_decl != NULL) {
+        if (last_decl != NULL) {
+            last_decl->next = analyzer->first_extra_decl;
+        } else {
+            unit->first_decl = analyzer->first_extra_decl;
         }
     }
 }

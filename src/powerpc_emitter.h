@@ -15,22 +15,32 @@ typedef struct StringPoolEntry {
     struct StringPoolEntry *next;
 } StringPoolEntry;
 
+typedef struct FloatPoolEntry {
+    uint32_t_c89 id;
+    double value;
+    bool_c89 is_f32;
+    struct FloatPoolEntry *next;
+} FloatPoolEntry;
+
 typedef struct FunctionTocEntry {
     StringSlice emitted_name;
     struct FunctionTocEntry *next;
 } FunctionTocEntry;
-
-typedef struct LoopLabels {
-    uint32_t_c89 continue_label;
-    uint32_t_c89 break_label;
-    struct LoopLabels *parent;
-} LoopLabels;
 
 typedef struct DeferEntry {
     Statement *stmt;
     bool_c89 is_errdefer;
     struct DeferEntry *next;
 } DeferEntry;
+
+typedef struct LoopLabels {
+    StringSlice label;
+    bool_c89 is_block;
+    uint32_t_c89 continue_label;
+    uint32_t_c89 break_label;
+    DeferEntry *defer_watermark;
+    struct LoopLabels *parent;
+} LoopLabels;
 
 typedef struct PowerPcEmitter {
     FILE *output;
@@ -39,8 +49,13 @@ typedef struct PowerPcEmitter {
 
     uint32_t_c89 next_label_id;
     uint32_t_c89 next_string_id;
+    uint32_t_c89 next_float_id;
+    bool_c89 uses_i2f_bias;
+
     StringPoolEntry *first_string;
     StringPoolEntry *last_string;
+    FloatPoolEntry *first_float;
+    FloatPoolEntry *last_float;
     FunctionTocEntry *first_fn_toc;
 
     /* Per-function emission state */

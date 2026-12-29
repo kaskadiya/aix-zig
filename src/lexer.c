@@ -59,6 +59,7 @@ const char *token_kind_name(TokenKind kind) {
         case TOKEN_IDENTIFIER: return "identifier";
         case TOKEN_BUILTIN_IDENTIFIER: return "builtin identifier";
         case TOKEN_INTEGER_LITERAL: return "integer literal";
+        case TOKEN_FLOAT_LITERAL: return "float literal";
         case TOKEN_CHARACTER_LITERAL: return "character literal";
         case TOKEN_STRING_LITERAL: return "string literal";
         case TOKEN_KEYWORD_ALIGN: return "align";
@@ -300,15 +301,44 @@ void lexer_initialize(Lexer *lexer,
 }
 
 static Token lex_number(Lexer *lexer, const char *start, SourceLocation loc) {
+    bool_c89 is_float = BOOL_FALSE;
+
+    /* Hex, octal, or binary integer literal */
+    if (*start == '0' && !is_at_end(lexer)) {
+        char next = peek_char(lexer);
+        if (next == 'x' || next == 'X' || next == 'b' || next == 'B' ||
+            next == 'o' || next == 'O') {
+            advance_char(lexer);
+            while (!is_at_end(lexer)) {
+                char ch = peek_char(lexer);
+                if (is_ascii_digit(ch) || is_ascii_alpha(ch) || ch == '_') {
+                    advance_char(lexer);
+                } else {
+                    break;
+                }
+            }
+            return make_token(TOKEN_INTEGER_LITERAL, start, lexer->cursor, loc);
+        }
+    }
+
     while (!is_at_end(lexer)) {
         char ch = peek_char(lexer);
-        if (is_ascii_digit(ch) || is_ascii_alpha(ch) || ch == '_') {
+        if (is_ascii_digit(ch) || ch == '_') {
             advance_char(lexer);
+        } else if (ch == '.' && peek_next_char(lexer) != '.' && !is_float) {
+            is_float = BOOL_TRUE;
+            advance_char(lexer);
+        } else if ((ch == 'e' || ch == 'E') && is_float) {
+            advance_char(lexer);
+            if (!is_at_end(lexer) && (peek_char(lexer) == '+' || peek_char(lexer) == '-')) {
+                advance_char(lexer);
+            }
         } else {
             break;
         }
     }
-    return make_token(TOKEN_INTEGER_LITERAL, start, lexer->cursor, loc);
+    return make_token(is_float ? TOKEN_FLOAT_LITERAL : TOKEN_INTEGER_LITERAL,
+                      start, lexer->cursor, loc);
 }
 
 static Token lex_string(Lexer *lexer, const char *start, SourceLocation loc) {
