@@ -32,7 +32,8 @@ typedef enum TypeExpressionKind {
     TYPE_EXPR_FUNCTION,
     TYPE_EXPR_TYPEOF,
     TYPE_EXPR_THIS,
-    TYPE_EXPR_ANYTYPE
+    TYPE_EXPR_ANYTYPE,
+    TYPE_EXPR_SYNTH_TYPE
 } TypeExpressionKind;
 
 typedef enum PointerKind {
@@ -179,6 +180,7 @@ typedef enum ExpressionKind {
     EXPR_SWITCH,
     EXPR_LABELED_BLOCK,
     EXPR_INLINE_ASM,
+    EXPR_COMPTIME,
     EXPR_STRUCT_INITIALIZER,
     EXPR_ARRAY_INITIALIZER
 } ExpressionKind;
@@ -448,6 +450,7 @@ struct Statement {
         } block;
         struct {
             bool_c89 is_const;
+            bool_c89 is_comptime;
             StringSlice name;
             TypeExpression *type_expr; /* optional */
             Expression *align_expr;    /* optional align(N) */
@@ -474,12 +477,14 @@ struct Statement {
         } if_stmt;
         struct {
             StringSlice label; /* optional outer: while (...) */
+            bool_c89 is_inline;
             Expression *condition;
             bool_c89 has_capture;
             StringSlice capture_name;
             SymbolEntry *capture_symbol;
             Statement *continue_stmt; /* optional : (i += 1) */
             Statement *body;
+            Statement *unrolled_block;
         } while_stmt;
         struct {
             StringSlice label; /* optional outer: for (...) */

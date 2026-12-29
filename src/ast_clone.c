@@ -81,6 +81,7 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
         case TYPE_EXPR_ANYTYPE:
             break;
         case TYPE_EXPR_TYPEOF:
+        case TYPE_EXPR_SYNTH_TYPE:
             dst->data.typeof_type.target_expr = ast_clone_expression(arena, src->data.typeof_type.target_expr);
             break;
         case TYPE_EXPR_CALL:
@@ -317,6 +318,9 @@ Expression *ast_clone_expression(MemoryArena *arena, const Expression *src) {
             }
             break;
         }
+        case EXPR_COMPTIME:
+            dst->data.unary.operand = ast_clone_expression(arena, src->data.unary.operand);
+            break;
         case EXPR_STRUCT_INITIALIZER: {
             FieldInitializer *ftail = NULL;
             const FieldInitializer *fi;

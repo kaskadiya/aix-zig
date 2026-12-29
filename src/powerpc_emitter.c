@@ -2016,6 +2016,10 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             break;
         }
 
+        case EXPR_COMPTIME:
+            emit_expression(emitter, expr->data.unary.operand);
+            break;
+
         case EXPR_STRUCT_INITIALIZER:
         case EXPR_ARRAY_INITIALIZER:
             emit_load_immediate(emitter, 3, 0);
@@ -2183,9 +2187,14 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
         }
 
         case STMT_VARIABLE_DECL: {
-            SymbolEntry *sym = stmt->data.var_decl.resolved_symbol;
-            int32_t_c89 offset = AIX_LOCAL_BASE_OFFSET + sym->stack_offset;
-            emit_initializer_into_addr(emitter, stmt->data.var_decl.initializer, offset, sym->type);
+            if (stmt->data.var_decl.is_comptime) {
+                break;
+            }
+            {
+                SymbolEntry *sym = stmt->data.var_decl.resolved_symbol;
+                int32_t_c89 offset = AIX_LOCAL_BASE_OFFSET + sym->stack_offset;
+                emit_initializer_into_addr(emitter, stmt->data.var_decl.initializer, offset, sym->type);
+            }
             break;
         }
 
@@ -2332,6 +2341,11 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
         }
 
         case STMT_WHILE: {
+            if (stmt->data.while_stmt.is_inline && stmt->data.while_stmt.unrolled_block != NULL) {
+                emit_statement(emitter, stmt->data.while_stmt.unrolled_block);
+                break;
+            }
+            {
             LoopLabels labels;
             uint32_t_c89 lbl_cond = allocate_label(emitter);
             uint32_t_c89 lbl_cont = allocate_label(emitter);
@@ -2369,6 +2383,7 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_break);
 
             emitter->current_loop = labels.parent;
+            }
             break;
         }
 

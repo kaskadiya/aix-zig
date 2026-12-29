@@ -367,6 +367,283 @@ void semantic_analyzer_initialize(SemanticAnalyzer *analyzer,
 }
 
 /* --------------------------------------------------------------------------
+ * Comptime AST interpreter (functions, loops, comptime var, inline while)
+ * -------------------------------------------------------------------------- */
+
+typedef struct ComptimeVarSlot {
+    StringSlice name;
+    int32_t_c89 value;
+    struct ComptimeVarSlot *next;
+} ComptimeVarSlot;
+
+typedef struct ComptimeEvalState {
+    SemanticAnalyzer *analyzer;
+    ComptimeVarSlot *vars;
+    uint32_t_c89 step_count;
+    uint32_t_c89 call_depth;
+    bool_c89 has_returned;
+    bool_c89 has_broken;
+    bool_c89 has_continued;
+    int32_t_c89 return_value;
+} ComptimeEvalState;
+
+static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c89 *out_val);
+static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt);
+
+static ComptimeVarSlot *ct_find_var(ComptimeEvalState *ct, StringSlice name) {
+    ComptimeVarSlot *v;
+    for (v = ct->vars; v != NULL; v = v->next) {
+        if (string_slice_equals(v->name, name)) {
+            return v;
+        }
+    }
+    return NULL;
+}
+
+static void ct_bind_var(ComptimeEvalState *ct, StringSlice name, int32_t_c89 val) {
+    ComptimeVarSlot *slot;
+    slot = (ComptimeVarSlot *)memory_arena_allocate_zeroed(ct->analyzer->arena, sizeof(ComptimeVarSlot));
+    slot->name = name;
+    slot->value = val;
+    slot->next = ct->vars;
+    ct->vars = slot;
+}
+
+static bool_c89 ct_eval_expr(ComptimeEvalState *ct, Expression *expr, int32_t_c89 *out_val) {
+    if (expr == NULL) {
+        *out_val = 0;
+        return BOOL_TRUE;
+    }
+    ct->step_count += 1U;
+    if (ct->step_count > 20000U) {
+        diagnostic_report_error(ct->analyzer->diagnostics, expr->location,
+                                "comptime evaluation exceeded step limit");
+        return BOOL_FALSE;
+    }
+
+    switch (expr->kind) {
+        case EXPR_INTEGER_LITERAL:
+            *out_val = (int32_t_c89)expr->data.integer_literal.value_lo;
+            return BOOL_TRUE;
+        case EXPR_CHARACTER_LITERAL:
+            *out_val = (int32_t_c89)expr->data.character_literal.value;
+            return BOOL_TRUE;
+        case EXPR_BOOLEAN_LITERAL:
+            *out_val = expr->data.boolean_literal.value ? 1 : 0;
+            return BOOL_TRUE;
+        case EXPR_IDENTIFIER: {
+            ComptimeVarSlot *slot = ct_find_var(ct, expr->data.identifier.name);
+            if (slot != NULL) {
+                *out_val = slot->value;
+                return BOOL_TRUE;
+            }
+            {
+                SymbolEntry *sym = lookup_symbol(ct->analyzer, expr->data.identifier.name);
+                if (sym != NULL && sym->has_const_int_value) {
+                    *out_val = sym->const_int_value;
+                    return BOOL_TRUE;
+                }
+            }
+            return BOOL_FALSE;
+        }
+        case EXPR_UNARY: {
+            int32_t_c89 v;
+            if (!ct_eval_expr(ct, expr->data.unary.operand, &v)) return BOOL_FALSE;
+            switch (expr->data.unary.op) {
+                case UNARY_NEGATE:
+                case UNARY_NEGATE_WRAP: *out_val = -v; return BOOL_TRUE;
+                case UNARY_BITWISE_NOT: *out_val = ~v; return BOOL_TRUE;
+                case UNARY_LOGICAL_NOT: *out_val = (v == 0) ? 1 : 0; return BOOL_TRUE;
+                default: return BOOL_FALSE;
+            }
+        }
+        case EXPR_BINARY: {
+            int32_t_c89 l, r;
+            BinaryOperator op = expr->data.binary.op;
+            if (!ct_eval_expr(ct, expr->data.binary.left, &l)) return BOOL_FALSE;
+            if (op == BINARY_LOGICAL_AND && l == 0) { *out_val = 0; return BOOL_TRUE; }
+            if (op == BINARY_LOGICAL_OR && l != 0)  { *out_val = 1; return BOOL_TRUE; }
+            if (!ct_eval_expr(ct, expr->data.binary.right, &r)) return BOOL_FALSE;
+            switch (op) {
+                case BINARY_ADD:
+                case BINARY_ADD_WRAP:      *out_val = l + r; return BOOL_TRUE;
+                case BINARY_SUBTRACT:
+                case BINARY_SUBTRACT_WRAP: *out_val = l - r; return BOOL_TRUE;
+                case BINARY_MULTIPLY:
+                case BINARY_MULTIPLY_WRAP: *out_val = l * r; return BOOL_TRUE;
+                case BINARY_DIVIDE:        if (r == 0) return BOOL_FALSE; *out_val = l / r; return BOOL_TRUE;
+                case BINARY_REMAINDER:     if (r == 0) return BOOL_FALSE; *out_val = l % r; return BOOL_TRUE;
+                case BINARY_BITWISE_AND:   *out_val = l & r; return BOOL_TRUE;
+                case BINARY_BITWISE_OR:    *out_val = l | r; return BOOL_TRUE;
+                case BINARY_BITWISE_XOR:   *out_val = l ^ r; return BOOL_TRUE;
+                case BINARY_SHIFT_LEFT:    *out_val = l << r; return BOOL_TRUE;
+                case BINARY_SHIFT_RIGHT:   *out_val = l >> r; return BOOL_TRUE;
+                case BINARY_EQUAL:         *out_val = (l == r) ? 1 : 0; return BOOL_TRUE;
+                case BINARY_NOT_EQUAL:     *out_val = (l != r) ? 1 : 0; return BOOL_TRUE;
+                case BINARY_LESS:          *out_val = (l < r)  ? 1 : 0; return BOOL_TRUE;
+                case BINARY_LESS_EQUAL:    *out_val = (l <= r) ? 1 : 0; return BOOL_TRUE;
+                case BINARY_GREATER:       *out_val = (l > r)  ? 1 : 0; return BOOL_TRUE;
+                case BINARY_GREATER_EQUAL: *out_val = (l >= r) ? 1 : 0; return BOOL_TRUE;
+                case BINARY_LOGICAL_AND:   *out_val = (l != 0 && r != 0) ? 1 : 0; return BOOL_TRUE;
+                case BINARY_LOGICAL_OR:    *out_val = (l != 0 || r != 0) ? 1 : 0; return BOOL_TRUE;
+                default: return BOOL_FALSE;
+            }
+        }
+        case EXPR_IF: {
+            int32_t_c89 c;
+            if (!ct_eval_expr(ct, expr->data.if_expr.condition, &c)) return BOOL_FALSE;
+            return ct_eval_expr(ct, c ? expr->data.if_expr.then_expr : expr->data.if_expr.else_expr, out_val);
+        }
+        case EXPR_CALL: {
+            SymbolEntry *fsym = NULL;
+            Declaration *fdecl = NULL;
+            int32_t_c89 arg_vals[16];
+            uint32_t_c89 argc = 0U;
+            ExpressionListItem *ai;
+            ParameterDecl *pi;
+            ComptimeVarSlot *saved_vars;
+            bool_c89 saved_ret;
+            int32_t_c89 saved_rval;
+
+            if (ct->call_depth >= 64U) {
+                diagnostic_report_error(ct->analyzer->diagnostics, expr->location,
+                                        "comptime recursion depth exceeded");
+                return BOOL_FALSE;
+            }
+            if (expr->data.call.callee->kind == EXPR_IDENTIFIER) {
+                fsym = lookup_symbol(ct->analyzer, expr->data.call.callee->data.identifier.name);
+            }
+            if (fsym == NULL || fsym->kind != SYMBOL_FUNCTION || fsym->generic_decl == NULL ||
+                fsym->generic_decl->data.function.body == NULL) {
+                return BOOL_FALSE;
+            }
+            fdecl = fsym->generic_decl;
+            for (ai = expr->data.call.first_arg; ai != NULL && argc < 16U; ai = ai->next) {
+                if (!ct_eval_expr(ct, ai->expression, &arg_vals[argc])) return BOOL_FALSE;
+                argc += 1U;
+            }
+
+            saved_vars = ct->vars;
+            saved_ret = ct->has_returned;
+            saved_rval = ct->return_value;
+            ct->vars = NULL;
+            ct->has_returned = BOOL_FALSE;
+            ct->return_value = 0;
+            ct->call_depth += 1U;
+
+            {
+                uint32_t_c89 idx = 0U;
+                for (pi = fdecl->data.function.first_param; pi != NULL && idx < argc; pi = pi->next, idx += 1U) {
+                    ct_bind_var(ct, pi->name, arg_vals[idx]);
+                }
+            }
+            (void)ct_eval_stmt(ct, fdecl->data.function.body);
+            *out_val = ct->return_value;
+
+            ct->call_depth -= 1U;
+            ct->vars = saved_vars;
+            ct->has_returned = saved_ret;
+            ct->return_value = saved_rval;
+            return BOOL_TRUE;
+        }
+        case EXPR_COMPTIME:
+            return ct_eval_expr(ct, expr->data.unary.operand, out_val);
+        default:
+            return BOOL_FALSE;
+    }
+}
+
+static bool_c89 ct_eval_stmt(ComptimeEvalState *ct, Statement *stmt) {
+    if (stmt == NULL) return BOOL_TRUE;
+    ct->step_count += 1U;
+    if (ct->step_count > 20000U) return BOOL_FALSE;
+
+    switch (stmt->kind) {
+        case STMT_BLOCK: {
+            ComptimeVarSlot *saved = ct->vars;
+            Statement *s;
+            for (s = stmt->data.block.first_stmt; s != NULL; s = s->next) {
+                if (!ct_eval_stmt(ct, s)) { ct->vars = saved; return BOOL_FALSE; }
+                if (ct->has_returned || ct->has_broken || ct->has_continued) break;
+            }
+            ct->vars = saved;
+            return BOOL_TRUE;
+        }
+        case STMT_VARIABLE_DECL: {
+            int32_t_c89 v = 0;
+            if (!ct_eval_expr(ct, stmt->data.var_decl.initializer, &v)) return BOOL_FALSE;
+            ct_bind_var(ct, stmt->data.var_decl.name, v);
+            return BOOL_TRUE;
+        }
+        case STMT_ASSIGNMENT: {
+            int32_t_c89 rhs = 0;
+            ComptimeVarSlot *slot = NULL;
+            if (!ct_eval_expr(ct, stmt->data.assignment.value, &rhs)) return BOOL_FALSE;
+            if (stmt->data.assignment.target->kind == EXPR_IDENTIFIER) {
+                slot = ct_find_var(ct, stmt->data.assignment.target->data.identifier.name);
+            }
+            if (slot == NULL) return BOOL_FALSE;
+            switch (stmt->data.assignment.op) {
+                case ASSIGN_SIMPLE:        slot->value = rhs; break;
+                case ASSIGN_ADD:
+                case ASSIGN_ADD_WRAP:      slot->value += rhs; break;
+                case ASSIGN_SUBTRACT:
+                case ASSIGN_SUBTRACT_WRAP: slot->value -= rhs; break;
+                case ASSIGN_MULTIPLY:
+                case ASSIGN_MULTIPLY_WRAP: slot->value *= rhs; break;
+                case ASSIGN_DIVIDE:        if (rhs != 0) slot->value /= rhs; break;
+                case ASSIGN_REMAINDER:     if (rhs != 0) slot->value %= rhs; break;
+                default: break;
+            }
+            return BOOL_TRUE;
+        }
+        case STMT_IF: {
+            int32_t_c89 c = 0;
+            if (!ct_eval_expr(ct, stmt->data.if_stmt.condition, &c)) return BOOL_FALSE;
+            if (c != 0) return ct_eval_stmt(ct, stmt->data.if_stmt.then_branch);
+            if (stmt->data.if_stmt.else_branch != NULL) return ct_eval_stmt(ct, stmt->data.if_stmt.else_branch);
+            return BOOL_TRUE;
+        }
+        case STMT_WHILE: {
+            for (;;) {
+                int32_t_c89 c = 0;
+                if (!ct_eval_expr(ct, stmt->data.while_stmt.condition, &c)) return BOOL_FALSE;
+                if (c == 0) break;
+                if (!ct_eval_stmt(ct, stmt->data.while_stmt.body)) return BOOL_FALSE;
+                if (ct->has_returned) break;
+                if (ct->has_broken) { ct->has_broken = BOOL_FALSE; break; }
+                ct->has_continued = BOOL_FALSE;
+                if (stmt->data.while_stmt.continue_stmt != NULL) {
+                    if (!ct_eval_stmt(ct, stmt->data.while_stmt.continue_stmt)) return BOOL_FALSE;
+                }
+            }
+            return BOOL_TRUE;
+        }
+        case STMT_RETURN: {
+            int32_t_c89 v = 0;
+            if (stmt->data.return_stmt.value != NULL) {
+                if (!ct_eval_expr(ct, stmt->data.return_stmt.value, &v)) return BOOL_FALSE;
+            }
+            ct->return_value = v;
+            ct->has_returned = BOOL_TRUE;
+            return BOOL_TRUE;
+        }
+        case STMT_BREAK:
+            ct->has_broken = BOOL_TRUE;
+            return BOOL_TRUE;
+        case STMT_CONTINUE:
+            ct->has_continued = BOOL_TRUE;
+            return BOOL_TRUE;
+        case STMT_EXPRESSION: {
+            int32_t_c89 dummy;
+            return ct_eval_expr(ct, stmt->data.expr_stmt.expression, &dummy);
+        }
+        default:
+            return BOOL_TRUE;
+    }
+}
+
+/* --------------------------------------------------------------------------
  * Constant integer evaluation
  * -------------------------------------------------------------------------- */
 
@@ -1154,6 +1431,50 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
         case TYPE_EXPR_ANYTYPE:
             result = analyzer->type_type;
             break;
+        case TYPE_EXPR_SYNTH_TYPE: {
+            /* Synthesize type from @Type(.{ .int = .{ .signedness = .signed, .bits = N } }) etc. */
+            Expression *te = type_expr->data.typeof_type.target_expr;
+            result = analyzer->type_i32;
+            if (te != NULL && te->kind == EXPR_STRUCT_INITIALIZER && te->data.struct_init.first_field != NULL) {
+                FieldInitializer *f = te->data.struct_init.first_field;
+                if (string_slice_equals_cstr(f->field_name, "void")) {
+                    result = analyzer->type_void;
+                } else if (string_slice_equals_cstr(f->field_name, "bool")) {
+                    result = analyzer->type_bool;
+                } else if (string_slice_equals_cstr(f->field_name, "int") &&
+                           f->value != NULL && f->value->kind == EXPR_STRUCT_INITIALIZER) {
+                    FieldInitializer *sub;
+                    bool_c89 is_signed = BOOL_TRUE;
+                    uint32_t_c89 bits = 32U;
+                    for (sub = f->value->data.struct_init.first_field; sub != NULL; sub = sub->next) {
+                        if (string_slice_equals_cstr(sub->field_name, "signedness") &&
+                            sub->value->kind == EXPR_ENUM_LITERAL) {
+                            is_signed = string_slice_equals_cstr(sub->value->data.enum_literal.name, "signed");
+                        } else if (string_slice_equals_cstr(sub->field_name, "bits")) {
+                            int32_t_c89 bv = 32;
+                            if (evaluate_constant_int(analyzer, sub->value, &bv) && bv >= 1 && bv <= 64) {
+                                bits = (uint32_t_c89)bv;
+                            }
+                        }
+                    }
+                    result = make_integer_type(analyzer->arena, bits, is_signed);
+                } else if (string_slice_equals_cstr(f->field_name, "float") &&
+                           f->value != NULL && f->value->kind == EXPR_STRUCT_INITIALIZER) {
+                    FieldInitializer *sub;
+                    uint32_t_c89 bits = 64U;
+                    for (sub = f->value->data.struct_init.first_field; sub != NULL; sub = sub->next) {
+                        if (string_slice_equals_cstr(sub->field_name, "bits")) {
+                            int32_t_c89 bv = 64;
+                            if (evaluate_constant_int(analyzer, sub->value, &bv)) {
+                                bits = (uint32_t_c89)bv;
+                            }
+                        }
+                    }
+                    result = (bits == 32U) ? analyzer->type_f32 : analyzer->type_f64;
+                }
+            }
+            break;
+        }
         case TYPE_EXPR_FUNCTION: {
             TypeListItem *item;
             SemanticParamType *ptail = NULL;
@@ -1704,6 +2025,30 @@ static SemanticType *analyze_builtin_call(SemanticAnalyzer *analyzer,
                    : analyzer->type_i32;
     }
 
+    if (string_slice_equals_cstr(name, "@embedFile")) {
+        if (arg1 != NULL && arg1->expression->kind == EXPR_STRING_LITERAL) {
+            char *full_path = resolve_import_path(analyzer->arena,
+                                                  analyzer->current_file_path,
+                                                  arg1->expression->data.string_literal.bytes);
+            size_t file_len = 0U;
+            char *bytes = read_imported_source(analyzer->arena, full_path, &file_len);
+            if (bytes == NULL) {
+                diagnostic_report_error_with_detail(analyzer->diagnostics, expr->location,
+                                                    "failed to open embedded file", full_path);
+                return analyzer->type_c_string;
+            }
+            expr->kind = EXPR_STRING_LITERAL;
+            expr->data.string_literal.bytes = bytes;
+            expr->data.string_literal.length = file_len;
+            return (expected_type != NULL && expected_type->kind == SEM_TYPE_SLICE)
+                       ? expected_type
+                       : analyzer->type_c_string;
+        }
+        diagnostic_report_error(analyzer->diagnostics, expr->location,
+                                "@embedFile requires a string literal path");
+        return analyzer->type_c_string;
+    }
+
     if (string_slice_equals_cstr(name, "@import")) {
         if (arg1 != NULL && arg1->expression->kind == EXPR_STRING_LITERAL) {
             return load_imported_module(analyzer,
@@ -1914,6 +2259,13 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                     result = analyzer->type_i32;
                 }
             } else {
+                if (sym->kind == SYMBOL_LOCAL_VARIABLE && !sym->is_const && sym->has_const_int_value) {
+                    expr->kind = EXPR_INTEGER_LITERAL;
+                    expr->data.integer_literal.value_hi = (sym->const_int_value < 0) ? 0xFFFFFFFFU : 0U;
+                    expr->data.integer_literal.value_lo = (uint32_t_c89)sym->const_int_value;
+                    result = sym->type;
+                    break;
+                }
                 expr->data.identifier.resolved_symbol = sym;
                 result = sym->type;
             }
@@ -2558,6 +2910,24 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             break;
         }
 
+        case EXPR_COMPTIME: {
+            ComptimeEvalState ct;
+            int32_t_c89 cval = 0;
+            memset(&ct, 0, sizeof(ct));
+            ct.analyzer = analyzer;
+            if (ct_eval_expr(&ct, expr->data.unary.operand, &cval)) {
+                expr->kind = EXPR_INTEGER_LITERAL;
+                expr->data.integer_literal.value_hi = (cval < 0) ? 0xFFFFFFFFU : 0U;
+                expr->data.integer_literal.value_lo = (uint32_t_c89)cval;
+                result = (inner_expected != NULL && inner_expected->kind == SEM_TYPE_INTEGER)
+                             ? inner_expected
+                             : analyzer->type_comptime_int;
+            } else {
+                result = analyze_expression(analyzer, expr->data.unary.operand, inner_expected);
+            }
+            break;
+        }
+
         case EXPR_INLINE_ASM: {
             AsmOperand *op;
             result = analyzer->type_void;
@@ -2742,7 +3112,7 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
                 }
                 sym->stack_offset = allocate_local_storage_aligned(analyzer, declared_type, explicit_align);
             }
-            if (stmt->data.var_decl.is_const) {
+            if (stmt->data.var_decl.is_const || stmt->data.var_decl.is_comptime) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, stmt->data.var_decl.initializer, &cval)) {
                     if (declared_type->kind == SEM_TYPE_INTEGER &&
@@ -2832,6 +3202,54 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
         }
 
         case STMT_WHILE: {
+            if (stmt->data.while_stmt.is_inline) {
+                Statement *outer_block;
+                Statement *btail = NULL;
+                uint32_t_c89 iters = 0U;
+
+                outer_block = (Statement *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(Statement));
+                outer_block->kind = STMT_BLOCK;
+                outer_block->location = stmt->location;
+
+                while (iters < 256U) {
+                    ComptimeEvalState ct;
+                    int32_t_c89 cond_val = 0;
+                    Statement *iter_body;
+
+                    memset(&ct, 0, sizeof(ct));
+                    ct.analyzer = analyzer;
+                    if (!ct_eval_expr(&ct, stmt->data.while_stmt.condition, &cond_val) || cond_val == 0) {
+                        break;
+                    }
+
+                    iter_body = ast_clone_statement(analyzer->arena, stmt->data.while_stmt.body);
+                    analyze_statement(analyzer, iter_body);
+                    if (btail == NULL) outer_block->data.block.first_stmt = iter_body;
+                    else btail->next = iter_body;
+                    btail = iter_body;
+
+                    /* Advance comptime continue statement (e.g., i += 1) */
+                    if (stmt->data.while_stmt.continue_stmt != NULL &&
+                        stmt->data.while_stmt.continue_stmt->kind == STMT_ASSIGNMENT &&
+                        stmt->data.while_stmt.continue_stmt->data.assignment.target->kind == EXPR_IDENTIFIER) {
+                        Statement *cs = stmt->data.while_stmt.continue_stmt;
+                        SymbolEntry *csym = lookup_symbol(analyzer, cs->data.assignment.target->data.identifier.name);
+                        int32_t_c89 rhs = 0;
+                        memset(&ct, 0, sizeof(ct));
+                        ct.analyzer = analyzer;
+                        if (csym != NULL && csym->has_const_int_value &&
+                            ct_eval_expr(&ct, cs->data.assignment.value, &rhs)) {
+                            if (cs->data.assignment.op == ASSIGN_ADD) csym->const_int_value += rhs;
+                            else if (cs->data.assignment.op == ASSIGN_SUBTRACT) csym->const_int_value -= rhs;
+                            else if (cs->data.assignment.op == ASSIGN_SIMPLE) csym->const_int_value = rhs;
+                        }
+                    }
+                    iters += 1U;
+                }
+                stmt->data.while_stmt.unrolled_block = outer_block;
+                break;
+            }
+            {
             SemanticType *cond_type = analyze_expression(analyzer, stmt->data.while_stmt.condition,
                                                          stmt->data.while_stmt.has_capture ? NULL : analyzer->type_bool);
             LabelAnalysisEntry lentry;
@@ -2871,6 +3289,7 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             analyzer->loop_depth -= 1U;
             if (has_label) {
                 analyzer->current_label = lentry.parent;
+            }
             }
             break;
         }
@@ -3305,6 +3724,7 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
             SemanticType *fn_type = build_function_signature_type(analyzer, decl);
             decl->resolved_symbol = define_symbol(analyzer, SYMBOL_FUNCTION, decl->name, fn_type,
                                                   BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+            decl->resolved_symbol->generic_decl = decl;
         } else if (decl->kind == DECL_VARIABLE) {
             SemanticType *vtype = NULL;
             SemanticType *itype = NULL;

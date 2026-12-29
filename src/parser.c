@@ -754,6 +754,16 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
             expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '@TypeOf'");
             return type_expr;
         }
+        if (string_slice_equals_cstr(btok.lexeme, "@Type")) {
+            advance_token(parser);
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after '@Type'");
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_SYNTH_TYPE;
+            type_expr->location = btok.location;
+            type_expr->data.typeof_type.target_expr = parse_expression(parser);
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '@Type'");
+            return type_expr;
+        }
     }
 
     if (check_token(parser, TOKEN_IDENTIFIER)) {
@@ -1212,6 +1222,15 @@ static Expression *parse_primary_expression(Parser *parser) {
         expr->kind = EXPR_TYPE_LITERAL;
         expr->location = tok.location;
         expr->data.type_literal.type_expr = parse_type_expression(parser);
+        return expr;
+    }
+
+    if (check_token(parser, TOKEN_KEYWORD_COMPTIME)) {
+        advance_token(parser);
+        expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+        expr->kind = EXPR_COMPTIME;
+        expr->location = tok.location;
+        expr->data.unary.operand = parse_expression(parser);
         return expr;
     }
 
@@ -2062,11 +2081,23 @@ static Statement *parse_statement(Parser *parser) {
             stmt->data.for_stmt.is_inline = BOOL_TRUE;
             return stmt;
         }
+        if (match_token(parser, TOKEN_KEYWORD_WHILE)) {
+            stmt = parse_while_statement(parser, loc, empty_label);
+            stmt->data.while_stmt.is_inline = BOOL_TRUE;
+            return stmt;
+        }
         diagnostic_report_error(parser->diagnostics, parser->current.location,
-                                "expected 'for' after 'inline'");
+                                "expected 'for' or 'while' after 'inline'");
     }
 
     if (match_token(parser, TOKEN_KEYWORD_COMPTIME)) {
+        if (check_token(parser, TOKEN_KEYWORD_VAR) || check_token(parser, TOKEN_KEYWORD_CONST)) {
+            stmt = parse_statement(parser);
+            if (stmt->kind == STMT_VARIABLE_DECL) {
+                stmt->data.var_decl.is_comptime = BOOL_TRUE;
+            }
+            return stmt;
+        }
         stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
         stmt->kind = STMT_COMPTIME;
         stmt->location = loc;
@@ -2233,6 +2264,8 @@ static bool_c89 is_type_definition_start(const Parser *parser) {
            check_token(parser, TOKEN_KEYWORD_ENUM) ||
            check_token(parser, TOKEN_KEYWORD_OPAQUE) ||
            check_token(parser, TOKEN_KEYWORD_ERROR) ||
+           (check_token(parser, TOKEN_BUILTIN_IDENTIFIER) &&
+            string_slice_equals_cstr(parser->current.lexeme, "@Type")) ||
            (check_token(parser, TOKEN_IDENTIFIER) &&
             peek_next_token((Parser *)parser).kind == TOKEN_PIPE_PIPE) ||
            (check_token(parser, TOKEN_KEYWORD_EXTERN) &&

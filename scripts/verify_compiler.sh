@@ -108,6 +108,8 @@ run_exit_test "inline_powerpc_asm" "tests/test_inline_asm.zig" 57
 run_exit_test "struct_sret_by_value" "tests/test_sret_structs.zig" 36
 run_exit_test "saturating_arithmetic" "tests/test_saturating_ops.zig" 87
 run_exit_test "error_merge_and_noreturn" "tests/test_error_merge_noreturn.zig" 51
+run_exit_test "comptime_interpreter_and_inline_while" "tests/test_comptime_eval.zig" 56
+run_exit_test "embed_file_and_synth_type" "tests/test_embed_and_synth_type.zig" 62
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
