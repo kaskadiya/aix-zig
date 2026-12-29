@@ -637,6 +637,36 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         return parse_function_type(parser, loc);
     }
 
+    if (match_token(parser, TOKEN_KEYWORD_ANYTYPE)) {
+        type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+        type_expr->kind = TYPE_EXPR_ANYTYPE;
+        type_expr->location = loc;
+        return type_expr;
+    }
+
+    if (check_token(parser, TOKEN_BUILTIN_IDENTIFIER)) {
+        Token btok = parser->current;
+        if (string_slice_equals_cstr(btok.lexeme, "@This")) {
+            advance_token(parser);
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after '@This'");
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '@This('");
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_THIS;
+            type_expr->location = btok.location;
+            return type_expr;
+        }
+        if (string_slice_equals_cstr(btok.lexeme, "@TypeOf")) {
+            advance_token(parser);
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after '@TypeOf'");
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_TYPEOF;
+            type_expr->location = btok.location;
+            type_expr->data.typeof_type.target_expr = parse_expression(parser);
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '@TypeOf'");
+            return type_expr;
+        }
+    }
+
     if (check_token(parser, TOKEN_IDENTIFIER)) {
         Token tok = parser->current;
         advance_token(parser);
@@ -802,7 +832,9 @@ static bool_c89 builtin_takes_first_type_arg(StringSlice name) {
     return string_slice_equals_cstr(name, "@as") ||
            string_slice_equals_cstr(name, "@sizeOf") ||
            string_slice_equals_cstr(name, "@alignOf") ||
-           string_slice_equals_cstr(name, "@fromBackingInt");
+           string_slice_equals_cstr(name, "@fromBackingInt") ||
+           string_slice_equals_cstr(name, "@hasDecl") ||
+           string_slice_equals_cstr(name, "@hasField");
 }
 
 static Expression *parse_switch_expression(Parser *parser, SourceLocation loc) {
@@ -931,6 +963,14 @@ static Expression *parse_primary_expression(Parser *parser) {
         expr->kind = EXPR_TYPE_LITERAL;
         expr->location = tok.location;
         expr->data.type_literal.type_expr = parse_type_expression(parser);
+        return expr;
+    }
+
+    if (check_token(parser, TOKEN_KEYWORD_UNREACHABLE)) {
+        advance_token(parser);
+        expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+        expr->kind = EXPR_UNREACHABLE;
+        expr->location = tok.location;
         return expr;
     }
 
@@ -1795,6 +1835,10 @@ static Declaration *parse_function_declaration(Parser *parser,
         param->name = param_tok.lexeme;
         param->location = param_tok.location;
         param->type_expr = parse_type_expression(parser);
+        if (param->type_expr->kind == TYPE_EXPR_ANYTYPE) {
+            param->is_anytype = BOOL_TRUE;
+            decl->data.function.has_comptime_params = BOOL_TRUE;
+        }
 
         if (tail == NULL) {
             decl->data.function.first_param = param;
@@ -1855,6 +1899,25 @@ static Declaration *parse_top_level_declaration(Parser *parser) {
         if (check_token(parser, TOKEN_STRING_LITERAL)) {
             advance_token(parser);
         }
+    }
+
+    if (match_token(parser, TOKEN_KEYWORD_TEST)) {
+        Declaration *decl;
+        const char *test_name = "anonymous";
+        size_t test_name_len = 9U;
+        if (check_token(parser, TOKEN_STRING_LITERAL)) {
+            decode_string_literal(parser, parser->current, &test_name, &test_name_len);
+            advance_token(parser);
+        }
+        decl = (Declaration *)memory_arena_allocate_zeroed(parser->arena, sizeof(Declaration));
+        decl->kind = DECL_TEST;
+        decl->is_public = BOOL_FALSE;
+        decl->linkage = LINKAGE_INTERNAL;
+        decl->name.data = test_name;
+        decl->name.length = test_name_len;
+        decl->location = loc;
+        decl->data.function.body = parse_block(parser);
+        return decl;
     }
 
     if (match_token(parser, TOKEN_KEYWORD_FN)) {

@@ -28,7 +28,10 @@ typedef enum TypeExpressionKind {
     TYPE_EXPR_OPTIONAL,
     TYPE_EXPR_ERROR_SET,
     TYPE_EXPR_ERROR_UNION,
-    TYPE_EXPR_FUNCTION
+    TYPE_EXPR_FUNCTION,
+    TYPE_EXPR_TYPEOF,
+    TYPE_EXPR_THIS,
+    TYPE_EXPR_ANYTYPE
 } TypeExpressionKind;
 
 typedef enum PointerKind {
@@ -128,6 +131,9 @@ struct TypeExpression {
             uint32_t_c89 param_count;
             TypeExpression *return_type;
         } function_type;
+        struct {
+            Expression *target_expr;
+        } typeof_type;
     } data;
 };
 
@@ -143,6 +149,7 @@ typedef enum ExpressionKind {
     EXPR_BOOLEAN_LITERAL,
     EXPR_UNDEFINED_LITERAL,
     EXPR_NULL_LITERAL,
+    EXPR_UNREACHABLE,
     EXPR_IDENTIFIER,
     EXPR_ENUM_LITERAL,
     EXPR_ERROR_VALUE,
@@ -285,9 +292,11 @@ struct Expression {
         } call;
         struct {
             StringSlice builtin_name;
-            TypeExpression *type_arg; /* used by @as, @sizeOf, @alignOf, @fromBackingInt */
+            TypeExpression *type_arg; /* used by @as, @sizeOf, @alignOf, @fromBackingInt, @hasDecl, @hasField */
             ExpressionListItem *first_arg;
             uint32_t_c89 arg_count;
+            bool_c89 has_const_bool_result;
+            bool_c89 const_bool_result;
         } builtin_call;
         struct {
             Expression *base;
@@ -417,6 +426,8 @@ struct Statement {
             bool_c89 has_capture;
             StringSlice capture_name;
             SymbolEntry *capture_symbol;
+            bool_c89 comptime_known;
+            bool_c89 comptime_cond_value;
             Statement *then_branch;
             Statement *else_branch; /* optional */
         } if_stmt;
@@ -475,6 +486,7 @@ typedef enum LinkageKind {
 
 typedef struct ParameterDecl {
     bool_c89 is_comptime;
+    bool_c89 is_anytype;
     StringSlice name;
     TypeExpression *type_expr;
     SourceLocation location;
@@ -485,7 +497,8 @@ typedef struct ParameterDecl {
 typedef enum DeclarationKind {
     DECL_FUNCTION = 0,
     DECL_VARIABLE,
-    DECL_TYPE_ALIAS
+    DECL_TYPE_ALIAS,
+    DECL_TEST
 } DeclarationKind;
 
 struct Declaration {

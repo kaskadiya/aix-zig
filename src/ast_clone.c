@@ -76,6 +76,11 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
     switch (src->kind) {
         case TYPE_EXPR_NAMED:
         case TYPE_EXPR_QUALIFIED:
+        case TYPE_EXPR_THIS:
+        case TYPE_EXPR_ANYTYPE:
+            break;
+        case TYPE_EXPR_TYPEOF:
+            dst->data.typeof_type.target_expr = ast_clone_expression(arena, src->data.typeof_type.target_expr);
             break;
         case TYPE_EXPR_CALL:
             dst->data.type_call.first_arg = clone_expr_list(arena, src->data.type_call.first_arg);
@@ -163,6 +168,7 @@ Expression *ast_clone_expression(MemoryArena *arena, const Expression *src) {
         case EXPR_BOOLEAN_LITERAL:
         case EXPR_UNDEFINED_LITERAL:
         case EXPR_NULL_LITERAL:
+        case EXPR_UNREACHABLE:
         case EXPR_ENUM_LITERAL:
         case EXPR_ERROR_VALUE:
             break;

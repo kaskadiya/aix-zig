@@ -59,9 +59,11 @@ typedef struct SemanticAnalyzer {
     Declaration *last_extra_decl;
 
     /* Current function analysis state */
+    SemanticType *current_container_type;
     SemanticType *current_return_type;
     int32_t_c89 current_local_bytes;
     uint32_t_c89 loop_depth;
+    uint32_t_c89 next_test_id;
     LabelAnalysisEntry *current_label;
 
     /* Cached primitive types */

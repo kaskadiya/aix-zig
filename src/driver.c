@@ -52,8 +52,9 @@ static char *read_entire_file(const char *path, size_t *out_length) {
 
 static void print_usage(const char *program_name) {
     fprintf(stderr,
-            "Usage: %s [-S] [-o output_file] input_file.zig\n"
+            "Usage: %s [-S] [--test] [-o output_file] input_file.zig\n"
             "  -S              Emit AIX PowerPC assembly only\n"
+            "  --test          Build native test runner for 'test' blocks\n"
             "  -o output_file  Specify output path (default: a.out or output.s)\n",
             program_name);
 }
@@ -102,6 +103,7 @@ int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *output_path = NULL;
     bool_c89 emit_assembly_only = BOOL_FALSE;
+    bool_c89 emit_test_runner = BOOL_FALSE;
     int i;
 
     char *source_buffer = NULL;
@@ -121,6 +123,8 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i += 1) {
         if (strcmp(argv[i], "-S") == 0) {
             emit_assembly_only = BOOL_TRUE;
+        } else if (strcmp(argv[i], "--test") == 0) {
+            emit_test_runner = BOOL_TRUE;
         } else if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
                 print_usage(argv[0]);
@@ -192,6 +196,7 @@ int main(int argc, char **argv) {
     }
 
     powerpc_emitter_initialize(&emitter, asm_file, &arena, &diagnostics);
+    emitter.emit_test_runner = emit_test_runner;
     powerpc_emitter_emit_unit(&emitter, unit);
     fclose(asm_file);
 

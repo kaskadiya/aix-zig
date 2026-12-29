@@ -31,8 +31,9 @@ struct SymbolEntry {
     /* Optional constant value for compile-time integer constants */
     bool_c89 has_const_int_value;
     int32_t_c89 const_int_value;
-    /* Template AST declaration for SYMBOL_GENERIC_FUNCTION */
+    /* Template AST declaration and defining scope for SYMBOL_GENERIC_FUNCTION */
     Declaration *generic_decl;
+    LexicalScope *defining_scope;
     struct SymbolEntry *next_in_scope;
 };
 

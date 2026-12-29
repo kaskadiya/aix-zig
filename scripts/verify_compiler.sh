@@ -35,6 +35,31 @@ run_exit_test() {
     fi
 }
 
+run_unit_test() {
+    test_name="$1"
+    source_file="$2"
+    bin_path="$OUT_DIR/$test_name"
+
+    if ! "$COMPILER" --test -o "$bin_path" "$source_file"; then
+        echo "FAIL: $test_name (test build failed)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+        return
+    fi
+
+    set +e
+    "$bin_path"
+    actual_status=$?
+    set -e
+
+    if [ "$actual_status" -eq 0 ]; then
+        echo "PASS: $test_name (unit tests passed)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: $test_name (unit tests failed with exit $actual_status)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+}
+
 run_reject_test() {
     test_name="$1"
     source_file="$2"
@@ -71,6 +96,9 @@ run_exit_test "unions_and_tagged_unions" "tests/test_unions.zig" 60
 run_exit_test "multifile_import" "tests/test_imports.zig" 47
 run_exit_test "labeled_blocks_and_loops" "tests/test_labeled_blocks.zig" 48
 run_exit_test "comptime_generics" "tests/test_comptime_generics.zig" 55
+run_exit_test "comptime_reflection_and_splat" "tests/test_comptime_reflection.zig" 70
+run_exit_test "safety_traps_and_unreachable" "tests/test_safety_traps.zig" 40
+run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"

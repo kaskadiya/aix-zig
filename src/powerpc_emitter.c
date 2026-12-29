@@ -113,7 +113,10 @@ static bool_c89 type_is_two_word(const SemanticType *type) {
     if (type == NULL) {
         return BOOL_FALSE;
     }
-    if (type->kind == SEM_TYPE_SLICE || type->kind == SEM_TYPE_ERROR_UNION) {
+    if (type->kind == SEM_TYPE_SLICE) {
+        return BOOL_TRUE;
+    }
+    if (type->kind == SEM_TYPE_ERROR_UNION && type->size_bytes == 8U) {
         return BOOL_TRUE;
     }
     if (type_is_64_int(type)) {
@@ -123,6 +126,10 @@ static bool_c89 type_is_two_word(const SemanticType *type) {
         return BOOL_TRUE;
     }
     return BOOL_FALSE;
+}
+
+static bool_c89 type_is_three_word(const SemanticType *type) {
+    return type != NULL && type->kind == SEM_TYPE_ERROR_UNION && type->size_bytes == 12U;
 }
 
 static bool_c89 type_is_signed_int(const SemanticType *type) {
@@ -216,6 +223,20 @@ static void emit_load_from_addr_reg(PowerPcEmitter *emitter,
         return;
     }
 
+    if (type_is_three_word(type)) {
+        if (dest_reg == addr_reg) {
+            fprintf(emitter->output, "    mr 11, %d\n", addr_reg);
+            fprintf(emitter->output, "    lwz %d, %ld(11)\n", dest_reg, (long)disp);
+            fprintf(emitter->output, "    lwz %d, %ld(11)\n", dest_reg + 1, (long)(disp + 4));
+            fprintf(emitter->output, "    lwz %d, %ld(11)\n", dest_reg + 2, (long)(disp + 8));
+        } else {
+            fprintf(emitter->output, "    lwz %d, %ld(%d)\n", dest_reg, (long)disp, addr_reg);
+            fprintf(emitter->output, "    lwz %d, %ld(%d)\n", dest_reg + 1, (long)(disp + 4), addr_reg);
+            fprintf(emitter->output, "    lwz %d, %ld(%d)\n", dest_reg + 2, (long)(disp + 8), addr_reg);
+        }
+        return;
+    }
+
     if (type_is_two_word(type)) {
         if (dest_reg == addr_reg) {
             fprintf(emitter->output, "    mr 11, %d\n", addr_reg);
@@ -257,6 +278,13 @@ static void emit_store_to_addr_reg(PowerPcEmitter *emitter,
         } else {
             fprintf(emitter->output, "    stfd 1, %ld(%d)\n", (long)disp, addr_reg);
         }
+        return;
+    }
+
+    if (type_is_three_word(type)) {
+        fprintf(emitter->output, "    stw %d, %ld(%d)\n", val_reg, (long)disp, addr_reg);
+        fprintf(emitter->output, "    stw %d, %ld(%d)\n", val_reg + 1, (long)(disp + 4), addr_reg);
+        fprintf(emitter->output, "    stw %d, %ld(%d)\n", val_reg + 2, (long)(disp + 8), addr_reg);
         return;
     }
 
@@ -346,19 +374,42 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
         case EXPR_INDEX: {
             SemanticType *base_type = expr->data.index_access.base->resolved_type;
             uint32_t_c89 elem_size = 4U;
+            bool_c89 has_bounds = BOOL_FALSE;
+            int32_t_c89 len_slot = 0;
 
             if (base_type != NULL && base_type->kind == SEM_TYPE_ARRAY) {
                 elem_size = base_type->data.array.element_type->size_bytes;
                 emit_lvalue_address(emitter, expr->data.index_access.base);
+                emit_push_r3(emitter);
+                emit_load_immediate(emitter, 3, (int32_t_c89)base_type->data.array.length);
+                len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+                emit_push_r3(emitter);
+                has_bounds = BOOL_TRUE;
             } else if (base_type != NULL && base_type->kind == SEM_TYPE_POINTER) {
                 elem_size = base_type->data.pointer.element_type->size_bytes;
                 emit_expression(emitter, expr->data.index_access.base);
+                emit_push_r3(emitter);
             } else if (base_type != NULL && base_type->kind == SEM_TYPE_SLICE) {
                 elem_size = base_type->data.slice.element_type->size_bytes;
                 emit_expression(emitter, expr->data.index_access.base);
+                emit_push_r3(emitter);
+                len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+                emit_push_reg(emitter, 4);
+                has_bounds = BOOL_TRUE;
+            } else {
+                emit_load_immediate(emitter, 3, 0);
+                emit_push_r3(emitter);
             }
-            emit_push_r3(emitter);
             emit_expression(emitter, expr->data.index_access.index);
+            if (has_bounds) {
+                uint32_t_c89 lbl_ok = allocate_label(emitter);
+                fprintf(emitter->output, "    lwz 4, %ld(31)\n", (long)len_slot);
+                fprintf(emitter->output, "    cmplw 0, 3, 4\n");
+                fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_ok);
+                fprintf(emitter->output, "    tw 31, 0, 0\n");
+                fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+                emitter->temp_depth -= 1;
+            }
             if (elem_size != 1U) {
                 emit_load_immediate(emitter, 4, (int32_t_c89)elem_size);
                 fprintf(emitter->output, "    mullw 3, 3, 4\n");
@@ -443,6 +494,20 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         return;
     }
 
+    if (init_expr->kind == EXPR_BUILTIN_CALL &&
+        string_slice_equals_cstr(init_expr->data.builtin_call.builtin_name, "@splat") &&
+        target_type != NULL && target_type->kind == SEM_TYPE_ARRAY &&
+        init_expr->data.builtin_call.first_arg != NULL) {
+        SemanticType *elem_type = target_type->data.array.element_type;
+        uint32_t_c89 idx;
+        emit_expression_as_type(emitter, init_expr->data.builtin_call.first_arg->expression, elem_type);
+        for (idx = 0U; idx < target_type->data.array.length; idx += 1U) {
+            int32_t_c89 eoff = local_frame_offset + (int32_t_c89)(idx * elem_type->size_bytes);
+            emit_store_to_addr_reg(emitter, 3, 31, eoff, elem_type);
+        }
+        return;
+    }
+
     if (init_expr->kind == EXPR_ARRAY_INITIALIZER &&
         target_type != NULL && target_type->kind == SEM_TYPE_ARRAY) {
         ExpressionListItem *item;
@@ -506,10 +571,17 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
     }
 
     if (target_type != NULL && target_type->kind == SEM_TYPE_ERROR_UNION) {
+        bool_c89 is_three = type_is_three_word(target_type);
         if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_ERROR_SET) {
             emit_expression(emitter, expr);
-            fprintf(emitter->output, "    mr 4, 3\n");
-            emit_load_immediate(emitter, 3, 0);
+            if (is_three) {
+                fprintf(emitter->output, "    mr 5, 3\n");
+                emit_load_immediate(emitter, 3, 0);
+                emit_load_immediate(emitter, 4, 0);
+            } else {
+                fprintf(emitter->output, "    mr 4, 3\n");
+                emit_load_immediate(emitter, 3, 0);
+            }
             return;
         }
         if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_ERROR_UNION) {
@@ -524,7 +596,7 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
             return;
         }
         emit_expression(emitter, expr);
-        emit_load_immediate(emitter, 4, 0);
+        emit_load_immediate(emitter, is_three ? 5 : 4, 0);
         return;
     }
 
@@ -745,6 +817,11 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
     StringSlice name = expr->data.builtin_call.builtin_name;
     ExpressionListItem *arg1 = expr->data.builtin_call.first_arg;
     ExpressionListItem *arg2 = (arg1 != NULL) ? arg1->next : NULL;
+
+    if (expr->data.builtin_call.has_const_bool_result) {
+        emit_load_immediate(emitter, 3, expr->data.builtin_call.const_bool_result ? 1 : 0);
+        return;
+    }
 
     if (string_slice_equals_cstr(name, "@sizeOf")) {
         uint32_t_c89 sz = (expr->data.builtin_call.type_arg != NULL &&
@@ -1240,6 +1317,10 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             emit_load_immediate(emitter, 4, 0);
             break;
 
+        case EXPR_UNREACHABLE:
+            fprintf(emitter->output, "    tw 31, 0, 0\n");
+            break;
+
         case EXPR_ERROR_VALUE:
             emit_load_immediate(emitter, 3, (int32_t_c89)expr->data.error_value.resolved_error_code);
             break;
@@ -1400,14 +1481,26 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                     case BINARY_MULTIPLY_WRAP:
                         fprintf(emitter->output, "    mullw 3, 3, 4\n");
                         break;
-                    case BINARY_DIVIDE:
+                    case BINARY_DIVIDE: {
+                        uint32_t_c89 lbl_div_ok = allocate_label(emitter);
+                        fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+                        fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_div_ok);
+                        fprintf(emitter->output, "    tw 31, 0, 0\n");
+                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_div_ok);
                         fprintf(emitter->output, "    %s 3, 3, 4\n", is_signed ? "divw" : "divwu");
                         break;
-                    case BINARY_REMAINDER:
+                    }
+                    case BINARY_REMAINDER: {
+                        uint32_t_c89 lbl_rem_ok = allocate_label(emitter);
+                        fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+                        fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_rem_ok);
+                        fprintf(emitter->output, "    tw 31, 0, 0\n");
+                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_rem_ok);
                         fprintf(emitter->output, "    %s 5, 3, 4\n", is_signed ? "divw" : "divwu");
                         fprintf(emitter->output, "    mullw 5, 5, 4\n");
                         fprintf(emitter->output, "    subf 3, 5, 3\n");
                         break;
+                    }
                     case BINARY_BITWISE_AND:
                         fprintf(emitter->output, "    and 3, 3, 4\n");
                         break;
@@ -1460,9 +1553,18 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             emit_load_from_addr_reg(emitter, 3, 3, 0, expr->resolved_type);
             break;
 
-        case EXPR_UNWRAP_OPTIONAL:
+        case EXPR_UNWRAP_OPTIONAL: {
+            SemanticType *ot = expr->data.unwrap_optional.operand->resolved_type;
+            bool_c89 is_ptr_opt = (ot != NULL && ot->kind == SEM_TYPE_OPTIONAL &&
+                                   ot->data.optional_type.is_null_pointer_opt);
+            uint32_t_c89 lbl_ok = allocate_label(emitter);
             emit_expression(emitter, expr->data.unwrap_optional.operand);
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_ptr_opt ? 3 : 4);
+            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_ok);
+            fprintf(emitter->output, "    tw 31, 0, 0\n");
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
             break;
+        }
 
         case EXPR_ORELSE: {
             uint32_t_c89 lbl_done = allocate_label(emitter);
@@ -1480,16 +1582,24 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
 
         case EXPR_TRY: {
             uint32_t_c89 lbl_ok = allocate_label(emitter);
+            bool_c89 op_three = type_is_three_word(expr->data.try_expr.operand->resolved_type);
+            bool_c89 ret_three = type_is_three_word(emitter->current_return_type);
+            int err_reg = op_three ? 5 : 4;
 
             emit_expression(emitter, expr->data.try_expr.operand);
-            fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", err_reg);
             fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_ok);
             if (emitter->active_defers != NULL) {
-                emit_push_reg(emitter, 4);
+                emit_push_reg(emitter, err_reg);
                 emit_active_defers(emitter, NULL, BOOL_TRUE);
-                emit_pop_into(emitter, 4);
+                emit_pop_into(emitter, ret_three ? 5 : 4);
+            } else if (err_reg != (ret_three ? 5 : 4)) {
+                fprintf(emitter->output, "    mr %d, %d\n", ret_three ? 5 : 4, err_reg);
             }
             emit_load_immediate(emitter, 3, 0);
+            if (ret_three) {
+                emit_load_immediate(emitter, 4, 0);
+            }
             fprintf(emitter->output, "    b L_%lu\n", (unsigned long)emitter->epilogue_label);
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
             break;
@@ -1497,13 +1607,15 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
 
         case EXPR_CATCH: {
             uint32_t_c89 lbl_done = allocate_label(emitter);
+            bool_c89 is_three = type_is_three_word(expr->data.catch_expr.left->resolved_type);
+            int err_reg = is_three ? 5 : 4;
 
             emit_expression(emitter, expr->data.catch_expr.left);
-            fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", err_reg);
             fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_done);
             if (expr->data.catch_expr.has_capture && expr->data.catch_expr.capture_symbol != NULL) {
                 int32_t_c89 off = AIX_LOCAL_BASE_OFFSET + expr->data.catch_expr.capture_symbol->stack_offset;
-                fprintf(emitter->output, "    stw 4, %ld(31)\n", (long)off);
+                fprintf(emitter->output, "    stw %d, %ld(31)\n", err_reg, (long)off);
             }
             if (expr->data.catch_expr.fallback_stmt != NULL) {
                 emit_statement(emitter, expr->data.catch_expr.fallback_stmt);
@@ -1850,12 +1962,26 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             break;
 
         case STMT_IF: {
-            uint32_t_c89 lbl_else = allocate_label(emitter);
-            uint32_t_c89 lbl_end = allocate_label(emitter);
-            SemanticType *ct = stmt->data.if_stmt.condition->resolved_type;
-            bool_c89 is_non_ptr_opt = (stmt->data.if_stmt.has_capture && ct != NULL &&
-                                       ct->kind == SEM_TYPE_OPTIONAL &&
-                                       !ct->data.optional_type.is_null_pointer_opt);
+            uint32_t_c89 lbl_else;
+            uint32_t_c89 lbl_end;
+            SemanticType *ct;
+            bool_c89 is_non_ptr_opt;
+
+            if (stmt->data.if_stmt.comptime_known) {
+                if (stmt->data.if_stmt.comptime_cond_value) {
+                    emit_statement(emitter, stmt->data.if_stmt.then_branch);
+                } else if (stmt->data.if_stmt.else_branch != NULL) {
+                    emit_statement(emitter, stmt->data.if_stmt.else_branch);
+                }
+                break;
+            }
+
+            lbl_else = allocate_label(emitter);
+            lbl_end = allocate_label(emitter);
+            ct = stmt->data.if_stmt.condition->resolved_type;
+            is_non_ptr_opt = (stmt->data.if_stmt.has_capture && ct != NULL &&
+                              ct->kind == SEM_TYPE_OPTIONAL &&
+                              !ct->data.optional_type.is_null_pointer_opt);
 
             emit_expression(emitter, stmt->data.if_stmt.condition);
             fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_non_ptr_opt ? 4 : 3);
@@ -2099,17 +2225,16 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
 
     emit_statement(emitter, decl->data.function.body);
 
-    if (string_slice_equals_cstr(ename, "main") &&
-        decl->data.function.return_type != NULL &&
-        decl->data.function.return_type->resolved_type != NULL) {
-        SemanticType *rt = decl->data.function.return_type->resolved_type;
-        if (rt->kind == SEM_TYPE_VOID) {
-            fprintf(emitter->output, "    li 3, 0\n");
-        } else if (rt->kind == SEM_TYPE_ERROR_UNION &&
-                   rt->data.error_union.payload_type->kind == SEM_TYPE_VOID) {
-            fprintf(emitter->output, "    li 3, 0\n");
-            fprintf(emitter->output, "    li 4, 0\n");
-        }
+    if (decl->kind == DECL_TEST ||
+        (emitter->current_return_type != NULL &&
+         emitter->current_return_type->kind == SEM_TYPE_ERROR_UNION &&
+         emitter->current_return_type->data.error_union.payload_type->kind == SEM_TYPE_VOID)) {
+        fprintf(emitter->output, "    li 3, 0\n");
+        fprintf(emitter->output, "    li 4, 0\n");
+    } else if (string_slice_equals_cstr(ename, "main") &&
+               emitter->current_return_type != NULL &&
+               emitter->current_return_type->kind == SEM_TYPE_VOID) {
+        fprintf(emitter->output, "    li 3, 0\n");
     }
 
     fprintf(emitter->output, "L_%lu:\n", (unsigned long)emitter->epilogue_label);
@@ -2150,10 +2275,50 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
     fprintf(emitter->output, "\n");
 
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
-        if (decl->kind == DECL_FUNCTION && !decl->data.function.has_comptime_params &&
+        if ((decl->kind == DECL_FUNCTION || (emitter->emit_test_runner && decl->kind == DECL_TEST)) &&
+            !decl->data.function.has_comptime_params &&
             decl->data.function.body != NULL) {
+            if (emitter->emit_test_runner && decl->kind == DECL_FUNCTION &&
+                string_slice_equals_cstr(decl->emitted_name, "main")) {
+                continue;
+            }
             emit_function(emitter, decl);
         }
+    }
+
+    if (emitter->emit_test_runner) {
+        uint32_t_c89 lbl_fail = allocate_label(emitter);
+        fprintf(emitter->output, "    .globl main\n");
+        fprintf(emitter->output, "    .globl .main\n");
+        fprintf(emitter->output, "    .csect main[DS]\n");
+        fprintf(emitter->output, "main:\n");
+        fprintf(emitter->output, "    .long .main, TOC[tc0], 0\n\n");
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".main:\n");
+        fprintf(emitter->output, "    mflr 0\n");
+        fprintf(emitter->output, "    stw 0, 8(1)\n");
+        fprintf(emitter->output, "    stwu 1, -64(1)\n");
+        for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+            if (decl->kind == DECL_TEST) {
+                fprintf(emitter->output, "    bl .%.*s\n",
+                        (int)decl->emitted_name.length, decl->emitted_name.data);
+                fprintf(emitter->output, "    nop\n");
+                fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+                fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_fail);
+            }
+        }
+        fprintf(emitter->output, "    li 3, 0\n");
+        fprintf(emitter->output, "    addi 1, 1, 64\n");
+        fprintf(emitter->output, "    lwz 0, 8(1)\n");
+        fprintf(emitter->output, "    mtlr 0\n");
+        fprintf(emitter->output, "    blr\n");
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_fail);
+        fprintf(emitter->output, "    li 3, 1\n");
+        fprintf(emitter->output, "    addi 1, 1, 64\n");
+        fprintf(emitter->output, "    lwz 0, 8(1)\n");
+        fprintf(emitter->output, "    mtlr 0\n");
+        fprintf(emitter->output, "    blr\n\n");
     }
 
     /* Emit global variables in .data[RW] */
