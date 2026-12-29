@@ -52,6 +52,7 @@ typedef struct PowerPcEmitter {
     uint32_t_c89 next_float_id;
     bool_c89 uses_i2f_bias;
     bool_c89 emit_test_runner;
+    bool_c89 strip_safety_checks;
 
     StringPoolEntry *first_string;
     StringPoolEntry *last_string;

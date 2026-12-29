@@ -9,4 +9,5 @@
 #include "ast_clone.c"
 #include "semantic_analyzer.c"
 #include "powerpc_emitter.c"
+#include "powerpc_optimizer.c"
 #include "driver.c"

@@ -8,6 +8,7 @@
 #include "memory_arena.h"
 #include "parser.h"
 #include "powerpc_emitter.h"
+#include "powerpc_optimizer.h"
 #include "semantic_analyzer.h"
 
 typedef enum DriverMode {
@@ -76,6 +77,9 @@ static void print_usage(const char *program_name) {
             "  -c                Assemble XCOFF object file only (same as build-obj)\n"
             "  --test            Build native test runner for 'test' blocks\n"
             "  -o output_file    Specify output path\n"
+            "  -O <mode>         Optimization: Debug, ReleaseSafe, ReleaseFast, ReleaseSmall\n");
+    fprintf(stderr,
+            "  -O0/-O1/-O2       Optimization level (0=Debug, 1/2=ReleaseSafe)\n"
             "  -L<dir>           Add library search directory for AIX ld\n"
             "  -l<name>          Link against library (e.g. -lm)\n"
             "  --zig-lib-dir <d> Specify standard library directory for @import(\"std\")\n"
@@ -160,6 +164,8 @@ int main(int argc, char **argv) {
     const char *output_path = NULL;
     const char *std_lib_dir = NULL;
     bool_c89 emit_test_runner = BOOL_FALSE;
+    bool_c89 enable_optimizer = BOOL_FALSE;
+    bool_c89 strip_safety_checks = BOOL_FALSE;
     char extra_ld_flags[1024];
     int i = 1;
 
@@ -211,6 +217,36 @@ int main(int argc, char **argv) {
             mode = DRIVER_MODE_BUILD_OBJ;
         } else if (strcmp(argv[i], "--test") == 0) {
             emit_test_runner = BOOL_TRUE;
+        } else if (strcmp(argv[i], "-O0") == 0 || strcmp(argv[i], "-ODebug") == 0) {
+            enable_optimizer = BOOL_FALSE;
+            strip_safety_checks = BOOL_FALSE;
+        } else if (strcmp(argv[i], "-O1") == 0 || strcmp(argv[i], "-O2") == 0 ||
+                   strcmp(argv[i], "-OReleaseSafe") == 0) {
+            enable_optimizer = BOOL_TRUE;
+            strip_safety_checks = BOOL_FALSE;
+        } else if (strcmp(argv[i], "-OReleaseFast") == 0 || strcmp(argv[i], "-OReleaseSmall") == 0) {
+            enable_optimizer = BOOL_TRUE;
+            strip_safety_checks = BOOL_TRUE;
+        } else if (strcmp(argv[i], "-O") == 0) {
+            const char *omode;
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            omode = argv[++i];
+            if (strcmp(omode, "Debug") == 0 || strcmp(omode, "0") == 0) {
+                enable_optimizer = BOOL_FALSE;
+                strip_safety_checks = BOOL_FALSE;
+            } else if (strcmp(omode, "ReleaseSafe") == 0 || strcmp(omode, "1") == 0 || strcmp(omode, "2") == 0) {
+                enable_optimizer = BOOL_TRUE;
+                strip_safety_checks = BOOL_FALSE;
+            } else if (strcmp(omode, "ReleaseFast") == 0 || strcmp(omode, "ReleaseSmall") == 0) {
+                enable_optimizer = BOOL_TRUE;
+                strip_safety_checks = BOOL_TRUE;
+            } else {
+                fprintf(stderr, "zig_compiler: unrecognized optimization mode '%s'\n", omode);
+                return 1;
+            }
         } else if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
                 print_usage(argv[0]);
@@ -315,12 +351,22 @@ int main(int argc, char **argv) {
 
     powerpc_emitter_initialize(&emitter, asm_file, &arena, &diagnostics);
     emitter.emit_test_runner = emit_test_runner;
+    emitter.strip_safety_checks = strip_safety_checks;
     powerpc_emitter_emit_unit(&emitter, unit);
     fclose(asm_file);
 
-    if (diagnostics.error_count > 0U) {
-        fprintf(stderr, "zig_compiler: code generation failed with %lu error(s)\n",
-                (unsigned long)diagnostics.error_count);
+    if (diagnostics.error_count == 0U && enable_optimizer) {
+        if (!powerpc_optimizer_optimize_file(asm_path, NULL)) {
+            fprintf(stderr, "zig_compiler: peephole optimizer failed\n");
+            exit_code = 1;
+        }
+    }
+
+    if (diagnostics.error_count > 0U || exit_code != 0) {
+        if (diagnostics.error_count > 0U) {
+            fprintf(stderr, "zig_compiler: code generation failed with %lu error(s)\n",
+                    (unsigned long)diagnostics.error_count);
+        }
         exit_code = 1;
     } else if (mode == DRIVER_MODE_BUILD_OBJ) {
         exit_code = invoke_aix_assembler(asm_path, final_out);

@@ -39,6 +39,7 @@ build/zig_compiler version
 Common options:
 
 - `-o <path>`: Output file path.
+- `-O <mode>`: Optimization mode: `Debug` (default), `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall` (also `-O0`, `-O1`, `-O2`, `-ODebug`, `-OReleaseSafe`, `-OReleaseFast`, `-OReleaseSmall`).
 - `-S`: Emit AIX PowerPC assembly only.
 - `-c`: Assemble XCOFF `.o` only (equivalent to `build-obj`).
 - `--test`: Compile `test "..."` blocks into a test runner binary.
@@ -47,7 +48,7 @@ Common options:
 
 ## Verification
 
-Run the 47-test suite natively on AIX 4.3:
+Run the 51-test suite natively on AIX 4.3:
 
 ```sh
 sh scripts/verify_compiler.sh
@@ -62,7 +63,7 @@ sh scripts/verify_compiler.sh
 - **Arithmetic and operators**: Standard arithmetic, wrapping (`+%`, `-%`, `*%`, `<<%`), saturating (`+|`, `-|`, `*|`, `<<|`), bitwise and shift operators, multiline string literals (`\\...`), compile-time `++` string concatenation, and `@"..."` escaped identifiers.
 - **Comptime and generics**: Generic functions and generic type constructors (`comptime T: type`, `anytype`), cached monomorphization, `comptime` blocks and `comptime var`, bounded `comptime` AST interpreter, `inline for`, `inline while`, and compile-time `if` branch pruning.
 - **Builtins**: `@import` (multi-file relative paths and `@import("std")`), `@embedFile`, `@This`, `@TypeOf`, `@typeInfo`, `@Type`, `@typeName`, `@field`, `@hasDecl` (`pub`-only per 0.17), `@hasField`, `@sizeOf`, `@alignOf`, `@bitSizeOf`, `@offsetOf`, `@compileError`, `@splat`, `@reduce`, `@Vector`, `@as`, `@intCast`, `@truncate`, `@bitCast`, `@ptrCast`, `@alignCast`, `@intFromPtr`, `@ptrFromInt`, `@floatFromInt`, `@intFromFloat`, `@backingInt`, `@fromBackingInt`, `@divTrunc`, `@divFloor`, `@divCeil`, `@divExact`, `@mod`, `@rem`, `@shlExact`, `@shrExact`, `@clz`, `@ctz`, `@popCount`, `@byteSwap`, `@abs`, `@min`, `@max`.
-- **AIX 4.3 / PowerPC 604**: Inline PowerPC `asm [volatile] (...)` with `%[name]` register substitution, C ABI interop (`extern "c"`, `export`), AIX XCOFF function descriptors (`[DS]` / TOC), `sret` by-value struct/union/array returns, stack arguments past 8 registers, and debug runtime safety traps (`tw 31, 0, 0` on bounds checks, `.?` null unwrap, divide/remainder by zero, and `unreachable`).
+- **AIX 4.3 / PowerPC 604**: Inline PowerPC `asm [volatile] (...)` with `%[name]` register substitution, C ABI interop (`extern "c"`, `export`), AIX XCOFF function descriptors (`[DS]` / TOC), `sret` by-value struct/union/array returns, stack arguments past 8 registers, debug runtime safety traps (`tw 31, 0, 0`), and a multi-pass PowerPC 604 peephole optimizer (`-OReleaseSafe` / `-OReleaseFast` / `-OReleaseSmall`, folding temp-stack spills, compound local assignments, immediate ALU/shift/multiply strength reductions, and comparison/branch sequences).
 - **Zig 0.17.1 removals enforced**: Rejects `i0`, `void{}`, `**`, `errdefer |err|`, `@intFromEnum`, `@enumFromInt`, `@cImport`, and pointers inside `packed struct`.
 - **Diagnostics**: Reports `file:line:col` with the offending source line and caret (`^`).
 
@@ -90,7 +91,7 @@ All modules are written in Zig 0.17.1 and re-exported from `lib/std.zig`:
 ## Unsupported
 
 - `build.zig` build system and package manager.
-- Optimizing compiler backend or register allocator (codegen is unoptimized stack-temp PowerPC assembly).
+- Global graph-coloring register allocator and SSA mid-end IR (optimization is currently a multi-pass PowerPC 604 peephole optimizer plus safety-check stripping in `ReleaseFast`/`ReleaseSmall`).
 - Software floating-point types (`f16`, `f80`, `f128`).
 - 128-bit integer multiplication and division (`i128`/`u128` currently support addition, subtraction, bitwise operations, and casts).
 - `async`/`await`/`anyframe` coroutines.

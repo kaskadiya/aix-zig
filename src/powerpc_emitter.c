@@ -416,13 +416,15 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
                 emit_push_r3(emitter);
             }
             emit_expression(emitter, expr->data.index_access.index);
-            if (has_bounds) {
+            if (has_bounds && !emitter->strip_safety_checks) {
                 uint32_t_c89 lbl_ok = allocate_label(emitter);
                 fprintf(emitter->output, "    lwz 4, %ld(31)\n", (long)len_slot);
                 fprintf(emitter->output, "    cmplw 0, 3, 4\n");
                 fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_ok);
                 fprintf(emitter->output, "    tw 31, 0, 0\n");
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+                emitter->temp_depth -= 1;
+            } else if (has_bounds) {
                 emitter->temp_depth -= 1;
             }
             if (elem_size != 1U) {
@@ -2027,20 +2029,24 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                         emit_mask_narrow_int(emitter, expr->resolved_type);
                         break;
                     case BINARY_DIVIDE: {
-                        uint32_t_c89 lbl_div_ok = allocate_label(emitter);
-                        fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
-                        fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_div_ok);
-                        fprintf(emitter->output, "    tw 31, 0, 0\n");
-                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_div_ok);
+                        if (!emitter->strip_safety_checks) {
+                            uint32_t_c89 lbl_div_ok = allocate_label(emitter);
+                            fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+                            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_div_ok);
+                            fprintf(emitter->output, "    tw 31, 0, 0\n");
+                            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_div_ok);
+                        }
                         fprintf(emitter->output, "    %s 3, 3, 4\n", is_signed ? "divw" : "divwu");
                         break;
                     }
                     case BINARY_REMAINDER: {
-                        uint32_t_c89 lbl_rem_ok = allocate_label(emitter);
-                        fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
-                        fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_rem_ok);
-                        fprintf(emitter->output, "    tw 31, 0, 0\n");
-                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_rem_ok);
+                        if (!emitter->strip_safety_checks) {
+                            uint32_t_c89 lbl_rem_ok = allocate_label(emitter);
+                            fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+                            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_rem_ok);
+                            fprintf(emitter->output, "    tw 31, 0, 0\n");
+                            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_rem_ok);
+                        }
                         fprintf(emitter->output, "    %s 5, 3, 4\n", is_signed ? "divw" : "divwu");
                         fprintf(emitter->output, "    mullw 5, 5, 4\n");
                         fprintf(emitter->output, "    subf 3, 5, 3\n");
@@ -2103,12 +2109,14 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             bool_c89 is_ptr_opt = (ot != NULL && ot->kind == SEM_TYPE_OPTIONAL &&
                                    ot->data.optional_type.is_null_pointer_opt);
             int flag_reg = is_ptr_opt ? 3 : (type_is_three_word(ot) ? 5 : 4);
-            uint32_t_c89 lbl_ok = allocate_label(emitter);
             emit_expression(emitter, expr->data.unwrap_optional.operand);
-            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", flag_reg);
-            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_ok);
-            fprintf(emitter->output, "    tw 31, 0, 0\n");
-            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+            if (!emitter->strip_safety_checks) {
+                uint32_t_c89 lbl_ok = allocate_label(emitter);
+                fprintf(emitter->output, "    cmpwi 0, %d, 0\n", flag_reg);
+                fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_ok);
+                fprintf(emitter->output, "    tw 31, 0, 0\n");
+                fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+            }
             break;
         }
 
@@ -2884,6 +2892,7 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     fprintf(emitter->output, "    stw 31, -4(1)\n");
     fprintf(emitter->output, "    stwu 1, %ld(1)\n", (long)(-total_frame));
     fprintf(emitter->output, "    mr 31, 1\n");
+    fprintf(emitter->output, "# temp_base=%ld\n", (long)emitter->temp_base_offset);
 
     if (emitter->current_sret_slot_offset >= 0) {
         int32_t_c89 sret_off = AIX_LOCAL_BASE_OFFSET + emitter->current_sret_slot_offset;

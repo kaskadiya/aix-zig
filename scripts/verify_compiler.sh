@@ -176,6 +176,60 @@ else
     FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
 fi
 
+# Verify PowerPC 604 peephole optimizer modes (-OReleaseSafe and -OReleaseFast)
+if "$COMPILER" build-exe -OReleaseSafe -o "$OUT_DIR/opt_cf_safe" tests/test_control_flow.zig; then
+    set +e
+    "$OUT_DIR/opt_cf_safe"
+    opt_rc=$?
+    set -e
+    if [ "$opt_rc" -eq 55 ]; then
+        echo "PASS: opt_release_safe_control_flow (exit 55)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: opt_release_safe_control_flow (expected 55, got $opt_rc)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+else
+    echo "FAIL: opt_release_safe_control_flow (build failed)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+set +e
+"$COMPILER" test -OReleaseSafe tests/test_std_crypto_json.zig
+opt_rc=$?
+set -e
+if [ "$opt_rc" -eq 0 ]; then
+    echo "PASS: opt_release_safe_crypto_json"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: opt_release_safe_crypto_json (exit $opt_rc)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+set +e
+"$COMPILER" test -OReleaseFast tests/test_std_math_sort_hash.zig
+opt_rc=$?
+set -e
+if [ "$opt_rc" -eq 0 ]; then
+    echo "PASS: opt_release_fast_math_sort_hash"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: opt_release_fast_math_sort_hash (exit $opt_rc)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+set +e
+"$COMPILER" test -OReleaseFast tests/test_std_hashmap_io.zig
+opt_rc=$?
+set -e
+if [ "$opt_rc" -eq 0 ]; then
+    echo "PASS: opt_release_fast_hashmap_io"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: opt_release_fast_hashmap_io (exit $opt_rc)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1

@@ -28,7 +28,8 @@ if [ "$INCREMENTAL" -eq 1 ]; then
     mkdir -p build/obj
     OBJS=""
     for src in src/memory_arena.c src/diagnostic.c src/lexer.c src/parser.c \
-               src/ast_clone.c src/semantic_analyzer.c src/powerpc_emitter.c src/driver.c; do
+               src/ast_clone.c src/semantic_analyzer.c src/powerpc_emitter.c \
+               src/powerpc_optimizer.c src/driver.c; do
         base=`basename "$src" .c`
         obj="build/obj/$base.o"
         if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
