@@ -8,11 +8,25 @@
 #include "syntax_tree.h"
 #include "type_system.h"
 
+typedef struct ErrorNameEntry {
+    StringSlice name;
+    uint32_t_c89 code;
+    struct ErrorNameEntry *next;
+} ErrorNameEntry;
+
 typedef struct SemanticAnalyzer {
     MemoryArena *arena;
     DiagnosticContext *diagnostics;
     LexicalScope *global_scope;
     LexicalScope *current_scope;
+
+    /* Global error ID table */
+    ErrorNameEntry *first_error_name;
+    uint32_t_c89 next_error_code;
+
+    /* Extra function declarations discovered inside structs */
+    Declaration *first_method_decl;
+    Declaration *last_method_decl;
 
     /* Current function analysis state */
     SemanticType *current_return_type;
@@ -29,6 +43,7 @@ typedef struct SemanticAnalyzer {
     SemanticType *type_i32;
     SemanticType *type_u32;
     SemanticType *type_comptime_int;
+    SemanticType *type_error_set;
     SemanticType *type_c_string; /* [*:0]const u8 */
 } SemanticAnalyzer;
 

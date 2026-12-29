@@ -4,17 +4,31 @@
 
 #include <string.h>
 
-#define AIX_LINKAGE_AND_PARAM_AREA 56
-#define TEMP_STACK_SLOT_COUNT      64
-#define TEMP_STACK_BYTES           (TEMP_STACK_SLOT_COUNT * 4)
+/*
+ * AIX 32-bit PowerPC stack frame layout:
+ *   0..23(1)   : linkage area (back chain, CR, LR, reserved, reserved, TOC)
+ *   24..55(1)  : outgoing parameter save area for r3..r10 (8 words)
+ *   56..87(1)  : outgoing stack arguments 9..16 (8 words)
+ *   88..(1)    : local variables, then expression temporary stack
+ */
+#define AIX_CALLER_STACK_ARG_OFFSET 56
+#define AIX_LOCAL_BASE_OFFSET       88
+#define TEMP_STACK_SLOT_COUNT       96
+#define TEMP_STACK_BYTES            (TEMP_STACK_SLOT_COUNT * 4)
 
 /* --------------------------------------------------------------------------
  * Forward declarations
  * -------------------------------------------------------------------------- */
 
 static void emit_expression(PowerPcEmitter *emitter, Expression *expr);
+static void emit_expression_as_type(PowerPcEmitter *emitter,
+                                    Expression *expr,
+                                    const SemanticType *target_type);
 static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr);
 static void emit_statement(PowerPcEmitter *emitter, Statement *stmt);
+static void emit_active_defers(PowerPcEmitter *emitter,
+                               DeferEntry *stop_at,
+                               bool_c89 include_errdefers);
 
 /* --------------------------------------------------------------------------
  * Utilities
@@ -47,6 +61,34 @@ static uint32_t_c89 intern_string_literal(PowerPcEmitter *emitter,
     return entry->id;
 }
 
+static void intern_function_toc(PowerPcEmitter *emitter, StringSlice emitted_name) {
+    FunctionTocEntry *entry;
+
+    for (entry = emitter->first_fn_toc; entry != NULL; entry = entry->next) {
+        if (string_slice_equals(entry->emitted_name, emitted_name)) {
+            return;
+        }
+    }
+    entry = (FunctionTocEntry *)memory_arena_allocate_zeroed(emitter->arena,
+                                                             sizeof(FunctionTocEntry));
+    entry->emitted_name = emitted_name;
+    entry->next = emitter->first_fn_toc;
+    emitter->first_fn_toc = entry;
+}
+
+static bool_c89 type_is_two_word(const SemanticType *type) {
+    if (type == NULL) {
+        return BOOL_FALSE;
+    }
+    if (type->kind == SEM_TYPE_SLICE || type->kind == SEM_TYPE_ERROR_UNION) {
+        return BOOL_TRUE;
+    }
+    if (type->kind == SEM_TYPE_OPTIONAL && !type->data.optional_type.is_null_pointer_opt) {
+        return BOOL_TRUE;
+    }
+    return BOOL_FALSE;
+}
+
 static bool_c89 type_is_signed_int(const SemanticType *type) {
     if (type == NULL) {
         return BOOL_TRUE;
@@ -74,7 +116,7 @@ static void emit_load_immediate(PowerPcEmitter *emitter, int reg, int32_t_c89 va
     }
 }
 
-static void emit_push_r3(PowerPcEmitter *emitter) {
+static void emit_push_reg(PowerPcEmitter *emitter, int reg) {
     int32_t_c89 offset = emitter->temp_base_offset + emitter->temp_depth * 4;
     if (emitter->temp_depth >= TEMP_STACK_SLOT_COUNT) {
         SourceLocation loc;
@@ -85,8 +127,12 @@ static void emit_push_r3(PowerPcEmitter *emitter) {
                                 "expression temporary stack overflow");
         return;
     }
-    fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)offset);
+    fprintf(emitter->output, "    stw %d, %ld(31)\n", reg, (long)offset);
     emitter->temp_depth += 1;
+}
+
+static void emit_push_r3(PowerPcEmitter *emitter) {
+    emit_push_reg(emitter, 3);
 }
 
 static void emit_pop_into(PowerPcEmitter *emitter, int reg) {
@@ -102,6 +148,18 @@ static void emit_load_from_addr_reg(PowerPcEmitter *emitter,
                                     int32_t_c89 disp,
                                     const SemanticType *type) {
     uint32_t_c89 size = (type != NULL) ? type->size_bytes : 4U;
+
+    if (type_is_two_word(type)) {
+        if (dest_reg == addr_reg) {
+            fprintf(emitter->output, "    mr 11, %d\n", addr_reg);
+            fprintf(emitter->output, "    lwz %d, %ld(11)\n", dest_reg, (long)disp);
+            fprintf(emitter->output, "    lwz %d, %ld(11)\n", dest_reg + 1, (long)(disp + 4));
+        } else {
+            fprintf(emitter->output, "    lwz %d, %ld(%d)\n", dest_reg, (long)disp, addr_reg);
+            fprintf(emitter->output, "    lwz %d, %ld(%d)\n", dest_reg + 1, (long)(disp + 4), addr_reg);
+        }
+        return;
+    }
 
     if (size == 1U) {
         fprintf(emitter->output, "    lbz %d, %ld(%d)\n", dest_reg, (long)disp, addr_reg);
@@ -125,6 +183,12 @@ static void emit_store_to_addr_reg(PowerPcEmitter *emitter,
                                    int32_t_c89 disp,
                                    const SemanticType *type) {
     uint32_t_c89 size = (type != NULL) ? type->size_bytes : 4U;
+
+    if (type_is_two_word(type)) {
+        fprintf(emitter->output, "    stw %d, %ld(%d)\n", val_reg, (long)disp, addr_reg);
+        fprintf(emitter->output, "    stw %d, %ld(%d)\n", val_reg + 1, (long)(disp + 4), addr_reg);
+        return;
+    }
 
     if (size == 1U) {
         fprintf(emitter->output, "    stb %d, %ld(%d)\n", val_reg, (long)disp, addr_reg);
@@ -159,11 +223,15 @@ static void emit_symbol_address(PowerPcEmitter *emitter, SymbolEntry *sym, int d
         return;
     }
     if (sym->kind == SYMBOL_LOCAL_VARIABLE || sym->kind == SYMBOL_PARAMETER) {
-        int32_t_c89 offset = AIX_LINKAGE_AND_PARAM_AREA + sym->stack_offset;
+        int32_t_c89 offset = AIX_LOCAL_BASE_OFFSET + sym->stack_offset;
         fprintf(emitter->output, "    addi %d, 31, %ld\n", dest_reg, (long)offset);
     } else if (sym->kind == SYMBOL_GLOBAL_VARIABLE) {
         fprintf(emitter->output, "    lwz %d, T_g_%.*s(2)\n",
                 dest_reg, (int)sym->name.length, sym->name.data);
+    } else if (sym->kind == SYMBOL_FUNCTION) {
+        intern_function_toc(emitter, sym->emitted_name);
+        fprintf(emitter->output, "    lwz %d, T_fn_%.*s(2)\n",
+                dest_reg, (int)sym->emitted_name.length, sym->emitted_name.data);
     } else {
         emit_load_immediate(emitter, dest_reg, 0);
     }
@@ -195,8 +263,8 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
                 emit_expression(emitter, expr->data.index_access.base);
             } else if (base_type != NULL && base_type->kind == SEM_TYPE_SLICE) {
                 elem_size = base_type->data.slice.element_type->size_bytes;
-                emit_lvalue_address(emitter, expr->data.index_access.base);
-                fprintf(emitter->output, "    lwz 3, 0(3)\n");
+                emit_expression(emitter, expr->data.index_access.base);
+                /* r3 already holds slice.ptr */
             }
             emit_push_r3(emitter);
             emit_expression(emitter, expr->data.index_access.index);
@@ -233,7 +301,7 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
 }
 
 /* --------------------------------------------------------------------------
- * Aggregate initialization directly into destination address in r3
+ * Aggregate initialization directly into destination address in frame
  * -------------------------------------------------------------------------- */
 
 static void emit_initializer_into_addr(PowerPcEmitter *emitter,
@@ -250,14 +318,13 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         for (finit = init_expr->data.struct_init.first_field; finit != NULL; finit = finit->next) {
             SemanticStructField *sfield;
             for (sfield = target_type->data.struct_type.first_field; sfield != NULL; sfield = sfield->next) {
-                if (sfield->name.length == finit->field_name.length &&
-                    memcmp(sfield->name.data, finit->field_name.data, sfield->name.length) == 0) {
+                if (string_slice_equals(sfield->name, finit->field_name)) {
                     int32_t_c89 foff = local_frame_offset + (int32_t_c89)sfield->byte_offset;
                     if (sfield->field_type->kind == SEM_TYPE_STRUCT ||
                         sfield->field_type->kind == SEM_TYPE_ARRAY) {
                         emit_initializer_into_addr(emitter, finit->value, foff, sfield->field_type);
                     } else {
-                        emit_expression(emitter, finit->value);
+                        emit_expression_as_type(emitter, finit->value, sfield->field_type);
                         emit_store_to_addr_reg(emitter, 3, 31, foff, sfield->field_type);
                     }
                     break;
@@ -278,7 +345,7 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
             if (elem_type->kind == SEM_TYPE_STRUCT || elem_type->kind == SEM_TYPE_ARRAY) {
                 emit_initializer_into_addr(emitter, item->expression, eoff, elem_type);
             } else {
-                emit_expression(emitter, item->expression);
+                emit_expression_as_type(emitter, item->expression, elem_type);
                 emit_store_to_addr_reg(emitter, 3, 31, eoff, elem_type);
             }
             index += 1U;
@@ -286,7 +353,6 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         return;
     }
 
-    /* Struct/array copy from another lvalue */
     if (target_type != NULL &&
         (target_type->kind == SEM_TYPE_STRUCT || target_type->kind == SEM_TYPE_ARRAY)) {
         emit_lvalue_address(emitter, init_expr);
@@ -296,12 +362,64 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         return;
     }
 
-    emit_expression(emitter, init_expr);
+    emit_expression_as_type(emitter, init_expr, target_type);
     emit_store_to_addr_reg(emitter, 3, 31, local_frame_offset, target_type);
 }
 
 /* --------------------------------------------------------------------------
- * Expression emission (result value in r3)
+ * Coerced expression emission (handles ?T and !T wrapping)
+ * -------------------------------------------------------------------------- */
+
+static void emit_expression_as_type(PowerPcEmitter *emitter,
+                                    Expression *expr,
+                                    const SemanticType *target_type) {
+    if (target_type != NULL && target_type->kind == SEM_TYPE_OPTIONAL) {
+        if (expr->kind == EXPR_NULL_LITERAL) {
+            emit_load_immediate(emitter, 3, 0);
+            if (!target_type->data.optional_type.is_null_pointer_opt) {
+                emit_load_immediate(emitter, 4, 0);
+            }
+            return;
+        }
+        if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_OPTIONAL) {
+            emit_expression(emitter, expr);
+            return;
+        }
+        emit_expression(emitter, expr);
+        if (!target_type->data.optional_type.is_null_pointer_opt) {
+            emit_load_immediate(emitter, 4, 1);
+        }
+        return;
+    }
+
+    if (target_type != NULL && target_type->kind == SEM_TYPE_ERROR_UNION) {
+        if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_ERROR_SET) {
+            emit_expression(emitter, expr);
+            fprintf(emitter->output, "    mr 4, 3\n");
+            emit_load_immediate(emitter, 3, 0);
+            return;
+        }
+        if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_ERROR_UNION) {
+            emit_expression(emitter, expr);
+            return;
+        }
+        if (target_type->data.error_union.payload_type != NULL &&
+            target_type->data.error_union.payload_type->kind == SEM_TYPE_VOID) {
+            emit_expression(emitter, expr);
+            emit_load_immediate(emitter, 3, 0);
+            emit_load_immediate(emitter, 4, 0);
+            return;
+        }
+        emit_expression(emitter, expr);
+        emit_load_immediate(emitter, 4, 0);
+        return;
+    }
+
+    emit_expression(emitter, expr);
+}
+
+/* --------------------------------------------------------------------------
+ * Expression emission (result value in r3, or r3:r4 for two-word types)
  * -------------------------------------------------------------------------- */
 
 static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
@@ -337,7 +455,7 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
         string_slice_equals_cstr(name, "@backingInt") ||
         string_slice_equals_cstr(name, "@fromBackingInt")) {
         if (arg1 != NULL) {
-            emit_expression(emitter, arg1->expression);
+            emit_expression_as_type(emitter, arg1->expression, expr->resolved_type);
             if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_INTEGER) {
                 uint32_t_c89 bits = expr->resolved_type->data.integer.bit_width;
                 bool_c89 is_signed = expr->resolved_type->data.integer.is_signed;
@@ -380,7 +498,6 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
             string_slice_equals_cstr(name, "@divFloor")) {
             fprintf(emitter->output, "    %s 3, 3, 4\n", is_signed ? "divw" : "divwu");
         } else if (string_slice_equals_cstr(name, "@divCeil")) {
-            /* ceil(a / b) for unsigned: (a + b - 1) / b; for signed: trunc + adj if rem > 0 */
             if (!is_signed) {
                 fprintf(emitter->output, "    add 5, 3, 4\n");
                 fprintf(emitter->output, "    addi 5, 5, -1\n");
@@ -400,7 +517,6 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
             }
         } else {
-            /* @rem / @mod */
             fprintf(emitter->output, "    %s 5, 3, 4\n", is_signed ? "divw" : "divwu");
             fprintf(emitter->output, "    mullw 5, 5, 4\n");
             fprintf(emitter->output, "    subf 3, 5, 3\n");
@@ -434,6 +550,233 @@ static void emit_comparison(PowerPcEmitter *emitter,
     fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
 }
 
+static void emit_switch(PowerPcEmitter *emitter, Expression *expr) {
+    SwitchProng *prong;
+    uint32_t_c89 prong_count = 0U;
+    uint32_t_c89 *prong_labels;
+    uint32_t_c89 lbl_end = allocate_label(emitter);
+    uint32_t_c89 idx = 0U;
+    int32_t_c89 subj_slot_offset;
+
+    for (prong = expr->data.switch_expr.first_prong; prong != NULL; prong = prong->next) {
+        prong_count += 1U;
+    }
+    prong_labels = (uint32_t_c89 *)memory_arena_allocate(emitter->arena,
+                                                         (prong_count + 1U) * sizeof(uint32_t_c89));
+    for (idx = 0U; idx < prong_count; idx += 1U) {
+        prong_labels[idx] = allocate_label(emitter);
+    }
+
+    /* Evaluate switch subject and keep it in a temp slot */
+    emit_expression(emitter, expr->data.switch_expr.subject);
+    subj_slot_offset = emitter->temp_base_offset + emitter->temp_depth * 4;
+    emit_push_r3(emitter);
+
+    /* Dispatch table */
+    idx = 0U;
+    for (prong = expr->data.switch_expr.first_prong; prong != NULL; prong = prong->next, idx += 1U) {
+        if (prong->is_else) {
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)prong_labels[idx]);
+        } else {
+            SwitchCaseItem *citem;
+            for (citem = prong->first_case; citem != NULL; citem = citem->next) {
+                if (citem->high_expr == NULL) {
+                    emit_expression(emitter, citem->low_expr);
+                    fprintf(emitter->output, "    mr 4, 3\n");
+                    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)subj_slot_offset);
+                    fprintf(emitter->output, "    cmpw 0, 3, 4\n");
+                    fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)prong_labels[idx]);
+                } else {
+                    uint32_t_c89 lbl_next = allocate_label(emitter);
+                    emit_expression(emitter, citem->low_expr);
+                    fprintf(emitter->output, "    mr 4, 3\n");
+                    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)subj_slot_offset);
+                    fprintf(emitter->output, "    cmpw 0, 3, 4\n");
+                    fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_next);
+                    emit_expression(emitter, citem->high_expr);
+                    fprintf(emitter->output, "    mr 4, 3\n");
+                    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)subj_slot_offset);
+                    fprintf(emitter->output, "    cmpw 0, 3, 4\n");
+                    fprintf(emitter->output, "    ble L_%lu\n", (unsigned long)prong_labels[idx]);
+                    fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_next);
+                }
+            }
+        }
+    }
+    fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_end);
+
+    /* Emit prong bodies */
+    idx = 0U;
+    for (prong = expr->data.switch_expr.first_prong; prong != NULL; prong = prong->next, idx += 1U) {
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)prong_labels[idx]);
+        if (prong->result_stmt != NULL) {
+            emit_statement(emitter, prong->result_stmt);
+        } else if (prong->result_expr != NULL) {
+            emit_expression_as_type(emitter, prong->result_expr, expr->resolved_type);
+        }
+        fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_end);
+    }
+
+    fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_end);
+    emitter->temp_depth -= 1;
+}
+
+static void emit_slice_expression(PowerPcEmitter *emitter, Expression *expr) {
+    SemanticType *base_type = expr->data.slice_expr.base->resolved_type;
+    uint32_t_c89 elem_size = 1U;
+    int32_t_c89 ptr_slot;
+    int32_t_c89 len_slot;
+    int32_t_c89 start_slot;
+
+    if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_SLICE) {
+        elem_size = expr->resolved_type->data.slice.element_type->size_bytes;
+    }
+
+    /* Obtain base ptr in r3 and base len in r4 */
+    if (base_type != NULL && base_type->kind == SEM_TYPE_ARRAY) {
+        emit_lvalue_address(emitter, expr->data.slice_expr.base);
+        emit_load_immediate(emitter, 4, (int32_t_c89)base_type->data.array.length);
+    } else if (base_type != NULL && base_type->kind == SEM_TYPE_SLICE) {
+        emit_expression(emitter, expr->data.slice_expr.base);
+    } else {
+        emit_expression(emitter, expr->data.slice_expr.base);
+        emit_load_immediate(emitter, 4, 0);
+    }
+
+    ptr_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+    emit_push_reg(emitter, 3);
+    len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+    emit_push_reg(emitter, 4);
+
+    if (expr->data.slice_expr.start_expr != NULL) {
+        emit_expression(emitter, expr->data.slice_expr.start_expr);
+    } else {
+        emit_load_immediate(emitter, 3, 0);
+    }
+    start_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+    emit_push_reg(emitter, 3);
+
+    if (expr->data.slice_expr.end_expr != NULL) {
+        emit_expression(emitter, expr->data.slice_expr.end_expr);
+    } else {
+        fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)len_slot);
+    }
+
+    /* r3 = end, load start into r5, compute len = end - start in r4 */
+    fprintf(emitter->output, "    lwz 5, %ld(31)\n", (long)start_slot);
+    fprintf(emitter->output, "    subf 4, 5, 3\n");
+
+    /* Compute new ptr = base_ptr + start * elem_size in r3 */
+    if (elem_size != 1U) {
+        emit_load_immediate(emitter, 6, (int32_t_c89)elem_size);
+        fprintf(emitter->output, "    mullw 5, 5, 6\n");
+    }
+    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)ptr_slot);
+    fprintf(emitter->output, "    add 3, 3, 5\n");
+
+    emitter->temp_depth -= 3;
+}
+
+static void emit_call(PowerPcEmitter *emitter, Expression *expr) {
+    SemanticType *fn_type = NULL;
+    SemanticParamType *param = NULL;
+    ExpressionListItem *arg;
+    uint32_t_c89 total_words = 0U;
+    uint32_t_c89 w;
+    bool_c89 is_indirect = BOOL_FALSE;
+    StringSlice direct_name;
+
+    direct_name.data = NULL;
+    direct_name.length = 0U;
+
+    if (expr->data.call.resolved_method != NULL) {
+        fn_type = expr->data.call.resolved_method->type;
+        direct_name = expr->data.call.resolved_method->emitted_name;
+    } else if (expr->data.call.callee->kind == EXPR_IDENTIFIER &&
+               expr->data.call.callee->data.identifier.resolved_symbol != NULL &&
+               expr->data.call.callee->data.identifier.resolved_symbol->kind == SYMBOL_FUNCTION) {
+        SymbolEntry *fsym = expr->data.call.callee->data.identifier.resolved_symbol;
+        fn_type = fsym->type;
+        direct_name = fsym->emitted_name;
+    } else {
+        SemanticType *ct = expr->data.call.callee->resolved_type;
+        is_indirect = BOOL_TRUE;
+        if (ct != NULL && ct->kind == SEM_TYPE_POINTER &&
+            ct->data.pointer.element_type->kind == SEM_TYPE_FUNCTION) {
+            fn_type = ct->data.pointer.element_type;
+        }
+    }
+
+    if (fn_type != NULL) {
+        param = fn_type->data.function.first_param;
+    }
+
+    /* Push implicit self argument for struct method calls */
+    if (expr->data.call.is_method_call) {
+        if (expr->data.call.receiver_needs_address) {
+            emit_lvalue_address(emitter, expr->data.call.method_receiver);
+        } else {
+            emit_expression(emitter, expr->data.call.method_receiver);
+        }
+        emit_push_reg(emitter, 3);
+        total_words += 1U;
+        if (param != NULL) {
+            param = param->next;
+        }
+    }
+
+    /* Evaluate explicit arguments left-to-right onto temp stack */
+    for (arg = expr->data.call.first_arg; arg != NULL; arg = arg->next) {
+        SemanticType *ptype = (param != NULL) ? param->param_type : arg->expression->resolved_type;
+        emit_expression_as_type(emitter, arg->expression, ptype);
+        emit_push_reg(emitter, 3);
+        total_words += 1U;
+        if (type_is_two_word(ptype)) {
+            emit_push_reg(emitter, 4);
+            total_words += 1U;
+        }
+        if (param != NULL) {
+            param = param->next;
+        }
+    }
+
+    if (total_words > 16U) {
+        diagnostic_report_error(emitter->diagnostics, expr->location,
+                                "more than 16 argument words not supported");
+    }
+
+    /* If indirect call, evaluate function pointer into r12 BEFORE loading arg regs */
+    if (is_indirect) {
+        emit_expression(emitter, expr->data.call.callee);
+        fprintf(emitter->output, "    mr 12, 3\n");
+    }
+
+    /* Pop argument words in reverse order: words >= 8 go to stack 56(1)+, 0..7 go to r3..r10 */
+    for (w = total_words; w > 0U; w -= 1U) {
+        uint32_t_c89 idx = w - 1U;
+        if (idx >= 8U) {
+            int32_t_c89 stack_disp = AIX_CALLER_STACK_ARG_OFFSET + (int32_t_c89)((idx - 8U) * 4U);
+            emit_pop_into(emitter, 0);
+            fprintf(emitter->output, "    stw 0, %ld(1)\n", (long)stack_disp);
+        } else {
+            emit_pop_into(emitter, (int)(3U + idx));
+        }
+    }
+
+    if (!is_indirect) {
+        fprintf(emitter->output, "    bl .%.*s\n", (int)direct_name.length, direct_name.data);
+        fprintf(emitter->output, "    nop\n");
+    } else {
+        /* AIX 32-bit XCOFF indirect call via function descriptor in r12 */
+        fprintf(emitter->output, "    stw 2, 20(1)\n");
+        fprintf(emitter->output, "    lwz 0, 0(12)\n");
+        fprintf(emitter->output, "    lwz 2, 4(12)\n");
+        fprintf(emitter->output, "    mtctr 0\n");
+        fprintf(emitter->output, "    bctrl\n");
+        fprintf(emitter->output, "    lwz 2, 20(1)\n");
+    }
+}
+
 static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
     if (expr == NULL) {
         return;
@@ -453,8 +796,16 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             break;
 
         case EXPR_UNDEFINED_LITERAL:
+            emit_load_immediate(emitter, 3, 0);
+            break;
+
         case EXPR_NULL_LITERAL:
             emit_load_immediate(emitter, 3, 0);
+            emit_load_immediate(emitter, 4, 0);
+            break;
+
+        case EXPR_ERROR_VALUE:
+            emit_load_immediate(emitter, 3, (int32_t_c89)expr->data.error_value.resolved_error_code);
             break;
 
         case EXPR_STRING_LITERAL: {
@@ -473,14 +824,16 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             SymbolEntry *sym = expr->data.identifier.resolved_symbol;
             if (sym == NULL) {
                 emit_load_immediate(emitter, 3, 0);
+            } else if (sym->kind == SYMBOL_FUNCTION) {
+                emit_symbol_address(emitter, sym, 3);
             } else if (sym->kind == SYMBOL_GLOBAL_VARIABLE && sym->has_const_int_value) {
                 emit_load_immediate(emitter, 3, sym->const_int_value);
             } else if (sym->kind == SYMBOL_LOCAL_VARIABLE || sym->kind == SYMBOL_PARAMETER) {
-                int32_t_c89 offset = AIX_LINKAGE_AND_PARAM_AREA + sym->stack_offset;
+                int32_t_c89 offset = AIX_LOCAL_BASE_OFFSET + sym->stack_offset;
                 emit_load_from_addr_reg(emitter, 3, 31, offset, sym->type);
             } else if (sym->kind == SYMBOL_GLOBAL_VARIABLE) {
-                emit_symbol_address(emitter, sym, 4);
-                emit_load_from_addr_reg(emitter, 3, 4, 0, sym->type);
+                emit_symbol_address(emitter, sym, 11);
+                emit_load_from_addr_reg(emitter, 3, 11, 0, sym->type);
             } else {
                 emit_load_immediate(emitter, 3, 0);
             }
@@ -519,7 +872,6 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
         case EXPR_BINARY: {
             BinaryOperator op = expr->data.binary.op;
 
-            /* Short-circuit logical AND */
             if (op == BINARY_LOGICAL_AND) {
                 uint32_t_c89 lbl_false = allocate_label(emitter);
                 uint32_t_c89 lbl_done = allocate_label(emitter);
@@ -537,7 +889,6 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 break;
             }
 
-            /* Short-circuit logical OR */
             if (op == BINARY_LOGICAL_OR) {
                 uint32_t_c89 lbl_true = allocate_label(emitter);
                 uint32_t_c89 lbl_done = allocate_label(emitter);
@@ -552,6 +903,21 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_true);
                 fprintf(emitter->output, "    li 3, 1\n");
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+                break;
+            }
+
+            /* Optional equality comparison with null: opt == null / opt != null */
+            if ((op == BINARY_EQUAL || op == BINARY_NOT_EQUAL) &&
+                expr->data.binary.left->resolved_type != NULL &&
+                expr->data.binary.left->resolved_type->kind == SEM_TYPE_OPTIONAL &&
+                expr->data.binary.right->kind == EXPR_NULL_LITERAL) {
+                bool_c89 is_ptr_opt = expr->data.binary.left->resolved_type->data.optional_type.is_null_pointer_opt;
+                emit_expression(emitter, expr->data.binary.left);
+                if (!is_ptr_opt) {
+                    fprintf(emitter->output, "    mr 3, 4\n");
+                }
+                emit_load_immediate(emitter, 4, 0);
+                emit_comparison(emitter, op, BOOL_FALSE);
                 break;
             }
 
@@ -614,38 +980,9 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             break;
         }
 
-        case EXPR_CALL: {
-            ExpressionListItem *arg;
-            uint32_t_c89 count = expr->data.call.arg_count;
-            uint32_t_c89 i;
-
-            if (count > 8U) {
-                diagnostic_report_error(emitter->diagnostics, expr->location,
-                                        "more than 8 call arguments not yet supported");
-                count = 8U;
-            }
-
-            /* Evaluate all arguments and push onto temp stack */
-            for (arg = expr->data.call.first_arg, i = 0; arg != NULL && i < count; arg = arg->next, i += 1U) {
-                emit_expression(emitter, arg->expression);
-                emit_push_r3(emitter);
-            }
-
-            /* Pop into r3..r10 in reverse order */
-            for (i = count; i > 0U; i -= 1U) {
-                emit_pop_into(emitter, (int)(2U + i));
-            }
-
-            if (expr->data.call.callee->kind == EXPR_IDENTIFIER) {
-                StringSlice fn_name = expr->data.call.callee->data.identifier.name;
-                fprintf(emitter->output, "    bl .%.*s\n", (int)fn_name.length, fn_name.data);
-                fprintf(emitter->output, "    nop\n");
-            } else {
-                diagnostic_report_error(emitter->diagnostics, expr->location,
-                                        "indirect function calls are not yet supported");
-            }
+        case EXPR_CALL:
+            emit_call(emitter, expr);
             break;
-        }
 
         case EXPR_BUILTIN_CALL:
             emit_builtin_call(emitter, expr);
@@ -656,13 +993,75 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             emit_load_from_addr_reg(emitter, 3, 3, 0, expr->resolved_type);
             break;
 
+        case EXPR_SLICE:
+            emit_slice_expression(emitter, expr);
+            break;
+
         case EXPR_DEREFERENCE:
             emit_expression(emitter, expr->data.dereference.operand);
             emit_load_from_addr_reg(emitter, 3, 3, 0, expr->resolved_type);
             break;
 
+        case EXPR_UNWRAP_OPTIONAL:
+            emit_expression(emitter, expr->data.unwrap_optional.operand);
+            /* Payload is in r3 */
+            break;
+
+        case EXPR_ORELSE: {
+            uint32_t_c89 lbl_done = allocate_label(emitter);
+            SemanticType *lt = expr->data.orelse_expr.left->resolved_type;
+            bool_c89 is_ptr_opt = (lt != NULL && lt->kind == SEM_TYPE_OPTIONAL &&
+                                   lt->data.optional_type.is_null_pointer_opt);
+
+            emit_expression(emitter, expr->data.orelse_expr.left);
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_ptr_opt ? 3 : 4);
+            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_done);
+            emit_expression(emitter, expr->data.orelse_expr.right);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+            break;
+        }
+
+        case EXPR_TRY: {
+            uint32_t_c89 lbl_ok = allocate_label(emitter);
+
+            emit_expression(emitter, expr->data.try_expr.operand);
+            fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+            fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_ok);
+            if (emitter->active_defers != NULL) {
+                emit_push_reg(emitter, 4);
+                emit_active_defers(emitter, NULL, BOOL_TRUE);
+                emit_pop_into(emitter, 4);
+            }
+            emit_load_immediate(emitter, 3, 0);
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)emitter->epilogue_label);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+            break;
+        }
+
+        case EXPR_CATCH: {
+            uint32_t_c89 lbl_done = allocate_label(emitter);
+
+            emit_expression(emitter, expr->data.catch_expr.left);
+            fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+            fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_done);
+            if (expr->data.catch_expr.has_capture && expr->data.catch_expr.capture_symbol != NULL) {
+                int32_t_c89 off = AIX_LOCAL_BASE_OFFSET + expr->data.catch_expr.capture_symbol->stack_offset;
+                fprintf(emitter->output, "    stw 4, %ld(31)\n", (long)off);
+            }
+            if (expr->data.catch_expr.fallback_stmt != NULL) {
+                emit_statement(emitter, expr->data.catch_expr.fallback_stmt);
+            } else if (expr->data.catch_expr.fallback_expr != NULL) {
+                emit_expression(emitter, expr->data.catch_expr.fallback_expr);
+            }
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+            break;
+        }
+
         case EXPR_FIELD_ACCESS: {
-            /* Enum constant: Color.red */
+            if (expr->data.field_access.resolved_method != NULL) {
+                emit_symbol_address(emitter, expr->data.field_access.resolved_method, 3);
+                break;
+            }
             if (expr->data.field_access.base->kind == EXPR_IDENTIFIER &&
                 expr->data.field_access.base->data.identifier.resolved_symbol != NULL &&
                 expr->data.field_access.base->data.identifier.resolved_symbol->kind == SYMBOL_TYPE &&
@@ -670,11 +1069,18 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 emit_load_immediate(emitter, 3, expr->data.field_access.resolved_offset);
                 break;
             }
-            /* Array .len is a compile-time constant */
             if (expr->data.field_access.base->resolved_type != NULL &&
                 expr->data.field_access.base->resolved_type->kind == SEM_TYPE_ARRAY &&
                 string_slice_equals_cstr(expr->data.field_access.field_name, "len")) {
                 emit_load_immediate(emitter, 3, expr->data.field_access.resolved_offset);
+                break;
+            }
+            if (expr->data.field_access.base->resolved_type != NULL &&
+                expr->data.field_access.base->resolved_type->kind == SEM_TYPE_SLICE) {
+                emit_expression(emitter, expr->data.field_access.base);
+                if (string_slice_equals_cstr(expr->data.field_access.field_name, "len")) {
+                    fprintf(emitter->output, "    mr 3, 4\n");
+                }
                 break;
             }
             emit_lvalue_address(emitter, expr);
@@ -689,13 +1095,17 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             emit_expression(emitter, expr->data.if_expr.condition);
             fprintf(emitter->output, "    cmpwi 0, 3, 0\n");
             fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_else);
-            emit_expression(emitter, expr->data.if_expr.then_expr);
+            emit_expression_as_type(emitter, expr->data.if_expr.then_expr, expr->resolved_type);
             fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_end);
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_else);
-            emit_expression(emitter, expr->data.if_expr.else_expr);
+            emit_expression_as_type(emitter, expr->data.if_expr.else_expr, expr->resolved_type);
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_end);
             break;
         }
+
+        case EXPR_SWITCH:
+            emit_switch(emitter, expr);
+            break;
 
         case EXPR_STRUCT_INITIALIZER:
         case EXPR_ARRAY_INITIALIZER:
@@ -708,12 +1118,108 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
  * Statement emission
  * -------------------------------------------------------------------------- */
 
-static void emit_active_defers(PowerPcEmitter *emitter, DeferEntry *stop_at) {
+static void emit_active_defers(PowerPcEmitter *emitter,
+                               DeferEntry *stop_at,
+                               bool_c89 include_errdefers) {
     DeferEntry *curr = emitter->active_defers;
     while (curr != stop_at && curr != NULL) {
-        emit_statement(emitter, curr->stmt);
+        if (!curr->is_errdefer || include_errdefers) {
+            emit_statement(emitter, curr->stmt);
+        }
         curr = curr->next;
     }
+}
+
+static void emit_for_statement(PowerPcEmitter *emitter, Statement *stmt) {
+    LoopLabels labels;
+    uint32_t_c89 lbl_cond = allocate_label(emitter);
+    uint32_t_c89 lbl_cont = allocate_label(emitter);
+    uint32_t_c89 lbl_break = allocate_label(emitter);
+    int32_t_c89 counter_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_counter_offset;
+    int32_t_c89 limit_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_limit_offset;
+    int32_t_c89 ptr_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_ptr_offset;
+    uint32_t_c89 elem_size = 4U;
+
+    labels.continue_label = lbl_cont;
+    labels.break_label = lbl_break;
+    labels.parent = emitter->current_loop;
+    emitter->current_loop = &labels;
+
+    if (stmt->data.for_stmt.is_range) {
+        emit_expression(emitter, stmt->data.for_stmt.iterable);
+        fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)counter_off);
+        emit_expression(emitter, stmt->data.for_stmt.range_end);
+        fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)limit_off);
+    } else {
+        SemanticType *iter_type = stmt->data.for_stmt.iterable->resolved_type;
+        if (iter_type != NULL && iter_type->kind == SEM_TYPE_ARRAY) {
+            elem_size = iter_type->data.array.element_type->size_bytes;
+            emit_lvalue_address(emitter, stmt->data.for_stmt.iterable);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)ptr_off);
+            emit_load_immediate(emitter, 3, (int32_t_c89)iter_type->data.array.length);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)limit_off);
+        } else if (iter_type != NULL && iter_type->kind == SEM_TYPE_SLICE) {
+            elem_size = iter_type->data.slice.element_type->size_bytes;
+            emit_expression(emitter, stmt->data.for_stmt.iterable);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)ptr_off);
+            fprintf(emitter->output, "    stw 4, %ld(31)\n", (long)limit_off);
+        }
+        emit_load_immediate(emitter, 3, 0);
+        fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)counter_off);
+    }
+
+    fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_cond);
+    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)counter_off);
+    fprintf(emitter->output, "    lwz 4, %ld(31)\n", (long)limit_off);
+    fprintf(emitter->output, "    cmplw 0, 3, 4\n");
+    fprintf(emitter->output, "    bge L_%lu\n", (unsigned long)lbl_break);
+
+    /* Bind loop captures */
+    if (stmt->data.for_stmt.is_range) {
+        if (stmt->data.for_stmt.elem_symbol != NULL) {
+            int32_t_c89 eoff = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.elem_symbol->stack_offset;
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)eoff);
+        }
+    } else {
+        if (stmt->data.for_stmt.elem_symbol != NULL) {
+            int32_t_c89 eoff = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.elem_symbol->stack_offset;
+            fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)counter_off);
+            if (elem_size != 1U) {
+                emit_load_immediate(emitter, 4, (int32_t_c89)elem_size);
+                fprintf(emitter->output, "    mullw 3, 3, 4\n");
+            }
+            fprintf(emitter->output, "    lwz 4, %ld(31)\n", (long)ptr_off);
+            fprintf(emitter->output, "    add 3, 4, 3\n");
+            if (stmt->data.for_stmt.elem_is_ptr) {
+                fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)eoff);
+            } else {
+                emit_load_from_addr_reg(emitter, 3, 3, 0, stmt->data.for_stmt.elem_symbol->type);
+                emit_store_to_addr_reg(emitter, 3, 31, eoff, stmt->data.for_stmt.elem_symbol->type);
+            }
+        }
+        if (stmt->data.for_stmt.index_symbol != NULL) {
+            int32_t_c89 ioff = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.index_symbol->stack_offset;
+            if (stmt->data.for_stmt.has_index_range && stmt->data.for_stmt.index_start != NULL) {
+                emit_expression(emitter, stmt->data.for_stmt.index_start);
+                fprintf(emitter->output, "    lwz 4, %ld(31)\n", (long)counter_off);
+                fprintf(emitter->output, "    add 3, 3, 4\n");
+            } else {
+                fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)counter_off);
+            }
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)ioff);
+        }
+    }
+
+    emit_statement(emitter, stmt->data.for_stmt.body);
+
+    fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_cont);
+    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)counter_off);
+    fprintf(emitter->output, "    addi 3, 3, 1\n");
+    fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)counter_off);
+    fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_cond);
+    fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_break);
+
+    emitter->current_loop = labels.parent;
 }
 
 static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
@@ -729,14 +1235,14 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             for (curr = stmt->data.block.first_stmt; curr != NULL; curr = curr->next) {
                 emit_statement(emitter, curr);
             }
-            emit_active_defers(emitter, saved_defers);
+            emit_active_defers(emitter, saved_defers, BOOL_FALSE);
             emitter->active_defers = saved_defers;
             break;
         }
 
         case STMT_VARIABLE_DECL: {
             SymbolEntry *sym = stmt->data.var_decl.resolved_symbol;
-            int32_t_c89 offset = AIX_LINKAGE_AND_PARAM_AREA + sym->stack_offset;
+            int32_t_c89 offset = AIX_LOCAL_BASE_OFFSET + sym->stack_offset;
             emit_initializer_into_addr(emitter, stmt->data.var_decl.initializer, offset, sym->type);
             break;
         }
@@ -768,14 +1274,14 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             emit_push_r3(emitter);
 
             if (op == ASSIGN_SIMPLE) {
-                emit_expression(emitter, stmt->data.assignment.value);
-                emit_pop_into(emitter, 4);
-                emit_store_to_addr_reg(emitter, 3, 4, 0, target_type);
+                emit_expression_as_type(emitter, stmt->data.assignment.value, target_type);
+                emit_pop_into(emitter, 5);
+                emit_store_to_addr_reg(emitter, 3, 5, 0, target_type);
             } else {
                 bool_c89 is_signed = type_is_signed_int(target_type);
                 emit_expression(emitter, stmt->data.assignment.value);
                 fprintf(emitter->output, "    mr 4, 3\n");
-                emit_pop_into(emitter, 5); /* address in r5 */
+                emit_pop_into(emitter, 5);
                 emit_load_from_addr_reg(emitter, 3, 5, 0, target_type);
                 switch (op) {
                     case ASSIGN_ADD:
@@ -809,11 +1315,19 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
         case STMT_IF: {
             uint32_t_c89 lbl_else = allocate_label(emitter);
             uint32_t_c89 lbl_end = allocate_label(emitter);
+            SemanticType *ct = stmt->data.if_stmt.condition->resolved_type;
+            bool_c89 is_non_ptr_opt = (stmt->data.if_stmt.has_capture && ct != NULL &&
+                                       ct->kind == SEM_TYPE_OPTIONAL &&
+                                       !ct->data.optional_type.is_null_pointer_opt);
 
             emit_expression(emitter, stmt->data.if_stmt.condition);
-            fprintf(emitter->output, "    cmpwi 0, 3, 0\n");
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_non_ptr_opt ? 4 : 3);
             if (stmt->data.if_stmt.else_branch != NULL) {
                 fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_else);
+                if (stmt->data.if_stmt.has_capture && stmt->data.if_stmt.capture_symbol != NULL) {
+                    int32_t_c89 coff = AIX_LOCAL_BASE_OFFSET + stmt->data.if_stmt.capture_symbol->stack_offset;
+                    emit_store_to_addr_reg(emitter, 3, 31, coff, stmt->data.if_stmt.capture_symbol->type);
+                }
                 emit_statement(emitter, stmt->data.if_stmt.then_branch);
                 fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_end);
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_else);
@@ -821,6 +1335,10 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_end);
             } else {
                 fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_end);
+                if (stmt->data.if_stmt.has_capture && stmt->data.if_stmt.capture_symbol != NULL) {
+                    int32_t_c89 coff = AIX_LOCAL_BASE_OFFSET + stmt->data.if_stmt.capture_symbol->stack_offset;
+                    emit_store_to_addr_reg(emitter, 3, 31, coff, stmt->data.if_stmt.capture_symbol->type);
+                }
                 emit_statement(emitter, stmt->data.if_stmt.then_branch);
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_end);
             }
@@ -832,6 +1350,10 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             uint32_t_c89 lbl_cond = allocate_label(emitter);
             uint32_t_c89 lbl_cont = allocate_label(emitter);
             uint32_t_c89 lbl_break = allocate_label(emitter);
+            SemanticType *ct = stmt->data.while_stmt.condition->resolved_type;
+            bool_c89 is_non_ptr_opt = (stmt->data.while_stmt.has_capture && ct != NULL &&
+                                       ct->kind == SEM_TYPE_OPTIONAL &&
+                                       !ct->data.optional_type.is_null_pointer_opt);
 
             labels.continue_label = lbl_cont;
             labels.break_label = lbl_break;
@@ -840,8 +1362,13 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
 
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_cond);
             emit_expression(emitter, stmt->data.while_stmt.condition);
-            fprintf(emitter->output, "    cmpwi 0, 3, 0\n");
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_non_ptr_opt ? 4 : 3);
             fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_break);
+
+            if (stmt->data.while_stmt.has_capture && stmt->data.while_stmt.capture_symbol != NULL) {
+                int32_t_c89 coff = AIX_LOCAL_BASE_OFFSET + stmt->data.while_stmt.capture_symbol->stack_offset;
+                emit_store_to_addr_reg(emitter, 3, 31, coff, stmt->data.while_stmt.capture_symbol->type);
+            }
 
             emit_statement(emitter, stmt->data.while_stmt.body);
 
@@ -856,16 +1383,36 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             break;
         }
 
+        case STMT_FOR:
+            emit_for_statement(emitter, stmt);
+            break;
+
         case STMT_RETURN: {
+            bool_c89 returning_error = BOOL_FALSE;
             if (stmt->data.return_stmt.value != NULL) {
-                emit_expression(emitter, stmt->data.return_stmt.value);
+                if (stmt->data.return_stmt.value->resolved_type != NULL &&
+                    stmt->data.return_stmt.value->resolved_type->kind == SEM_TYPE_ERROR_SET) {
+                    returning_error = BOOL_TRUE;
+                }
+                emit_expression_as_type(emitter, stmt->data.return_stmt.value, emitter->current_return_type);
                 if (emitter->active_defers != NULL) {
-                    emit_push_r3(emitter);
-                    emit_active_defers(emitter, NULL);
+                    emit_push_reg(emitter, 3);
+                    if (type_is_two_word(emitter->current_return_type)) {
+                        emit_push_reg(emitter, 4);
+                    }
+                    emit_active_defers(emitter, NULL, returning_error);
+                    if (type_is_two_word(emitter->current_return_type)) {
+                        emit_pop_into(emitter, 4);
+                    }
                     emit_pop_into(emitter, 3);
                 }
             } else {
-                emit_active_defers(emitter, NULL);
+                emit_active_defers(emitter, NULL, BOOL_FALSE);
+                if (emitter->current_return_type != NULL &&
+                    emitter->current_return_type->kind == SEM_TYPE_ERROR_UNION) {
+                    emit_load_immediate(emitter, 3, 0);
+                    emit_load_immediate(emitter, 4, 0);
+                }
             }
             fprintf(emitter->output, "    b L_%lu\n", (unsigned long)emitter->epilogue_label);
             break;
@@ -885,10 +1432,12 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             }
             break;
 
-        case STMT_DEFER: {
+        case STMT_DEFER:
+        case STMT_ERRDEFER: {
             DeferEntry *entry;
             entry = (DeferEntry *)memory_arena_allocate_zeroed(emitter->arena, sizeof(DeferEntry));
             entry->stmt = stmt->data.defer_stmt.deferred_stmt;
+            entry->is_errdefer = (stmt->kind == STMT_ERRDEFER) ? BOOL_TRUE : BOOL_FALSE;
             entry->next = emitter->active_defers;
             emitter->active_defers = entry;
             break;
@@ -904,41 +1453,40 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     ParameterDecl *param;
     int32_t_c89 total_frame;
     bool_c89 export_symbol;
+    StringSlice ename = decl->emitted_name;
 
     if (decl->data.function.body == NULL) {
         return;
     }
 
     export_symbol = (decl->linkage == LINKAGE_EXPORT) ||
-                    (decl->is_public && string_slice_equals_cstr(decl->name, "main"));
+                    (decl->is_public && string_slice_equals_cstr(ename, "main"));
 
-    /* Compute 16-byte aligned AIX PowerPC stack frame size */
-    total_frame = AIX_LINKAGE_AND_PARAM_AREA +
+    total_frame = AIX_LOCAL_BASE_OFFSET +
                   decl->data.function.local_frame_bytes +
                   TEMP_STACK_BYTES + 16;
     total_frame = (total_frame + 15) & ~15;
 
+    emitter->current_return_type = decl->resolved_symbol->type->data.function.return_type;
     emitter->frame_size = total_frame;
-    emitter->temp_base_offset = AIX_LINKAGE_AND_PARAM_AREA + decl->data.function.local_frame_bytes;
+    emitter->temp_base_offset = AIX_LOCAL_BASE_OFFSET + decl->data.function.local_frame_bytes;
     emitter->temp_depth = 0;
     emitter->epilogue_label = allocate_label(emitter);
     emitter->current_loop = NULL;
     emitter->active_defers = NULL;
 
-    /* Function descriptor in [DS] */
     if (export_symbol) {
-        fprintf(emitter->output, "    .globl %.*s\n", (int)decl->name.length, decl->name.data);
-        fprintf(emitter->output, "    .globl .%.*s\n", (int)decl->name.length, decl->name.data);
+        fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
+        fprintf(emitter->output, "    .globl .%.*s\n", (int)ename.length, ename.data);
     }
-    fprintf(emitter->output, "    .csect %.*s[DS]\n", (int)decl->name.length, decl->name.data);
-    fprintf(emitter->output, "%.*s:\n", (int)decl->name.length, decl->name.data);
+    fprintf(emitter->output, "    .csect %.*s[DS]\n", (int)ename.length, ename.data);
+    fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
     fprintf(emitter->output, "    .long .%.*s, TOC[tc0], 0\n\n",
-            (int)decl->name.length, decl->name.data);
+            (int)ename.length, ename.data);
 
-    /* Code in .text[PR] */
     fprintf(emitter->output, "    .csect .text[PR]\n");
     fprintf(emitter->output, "    .align 2\n");
-    fprintf(emitter->output, ".%.*s:\n", (int)decl->name.length, decl->name.data);
+    fprintf(emitter->output, ".%.*s:\n", (int)ename.length, ename.data);
 
     /* AIX 32-bit PowerPC prologue */
     fprintf(emitter->output, "    mflr 0\n");
@@ -947,27 +1495,58 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     fprintf(emitter->output, "    stwu 1, %ld(1)\n", (long)(-total_frame));
     fprintf(emitter->output, "    mr 31, 1\n");
 
-    /* Spill incoming register parameters r3..r10 into local frame slots */
+    /* Spill incoming parameters (words 0..7 from r3..r10, words >= 8 from caller's stack) */
     for (param = decl->data.function.first_param; param != NULL; param = param->next) {
         SymbolEntry *psym = param->resolved_symbol;
-        if (psym != NULL && psym->param_index < 8U) {
-            int32_t_c89 offset = AIX_LINKAGE_AND_PARAM_AREA + psym->stack_offset;
-            emit_store_to_addr_reg(emitter, (int)(3U + psym->param_index), 31, offset, psym->type);
+        if (psym == NULL) {
+            continue;
+        }
+        {
+            int32_t_c89 dst_off = AIX_LOCAL_BASE_OFFSET + psym->stack_offset;
+            uint32_t_c89 idx = psym->param_index;
+            if (type_is_two_word(psym->type)) {
+                if (idx < 8U) {
+                    fprintf(emitter->output, "    stw %u, %ld(31)\n", (unsigned int)(3U + idx), (long)dst_off);
+                } else {
+                    int32_t_c89 src_off = total_frame + AIX_CALLER_STACK_ARG_OFFSET + (int32_t_c89)((idx - 8U) * 4U);
+                    fprintf(emitter->output, "    lwz 0, %ld(31)\n", (long)src_off);
+                    fprintf(emitter->output, "    stw 0, %ld(31)\n", (long)dst_off);
+                }
+                if (idx + 1U < 8U) {
+                    fprintf(emitter->output, "    stw %u, %ld(31)\n", (unsigned int)(4U + idx), (long)(dst_off + 4));
+                } else {
+                    int32_t_c89 src_off = total_frame + AIX_CALLER_STACK_ARG_OFFSET + (int32_t_c89)((idx + 1U - 8U) * 4U);
+                    fprintf(emitter->output, "    lwz 0, %ld(31)\n", (long)src_off);
+                    fprintf(emitter->output, "    stw 0, %ld(31)\n", (long)(dst_off + 4));
+                }
+            } else {
+                if (idx < 8U) {
+                    emit_store_to_addr_reg(emitter, (int)(3U + idx), 31, dst_off, psym->type);
+                } else {
+                    int32_t_c89 src_off = total_frame + AIX_CALLER_STACK_ARG_OFFSET + (int32_t_c89)((idx - 8U) * 4U);
+                    fprintf(emitter->output, "    lwz 0, %ld(31)\n", (long)src_off);
+                    emit_store_to_addr_reg(emitter, 0, 31, dst_off, psym->type);
+                }
+            }
         }
     }
 
-    /* Emit body */
     emit_statement(emitter, decl->data.function.body);
 
-    /* Ensure void main returns exit status 0 to AIX crt0 */
-    if (string_slice_equals_cstr(decl->name, "main") &&
+    /* Ensure void or !void main returns exit status 0 to AIX crt0 */
+    if (string_slice_equals_cstr(ename, "main") &&
         decl->data.function.return_type != NULL &&
-        decl->data.function.return_type->resolved_type != NULL &&
-        decl->data.function.return_type->resolved_type->kind == SEM_TYPE_VOID) {
-        fprintf(emitter->output, "    li 3, 0\n");
+        decl->data.function.return_type->resolved_type != NULL) {
+        SemanticType *rt = decl->data.function.return_type->resolved_type;
+        if (rt->kind == SEM_TYPE_VOID) {
+            fprintf(emitter->output, "    li 3, 0\n");
+        } else if (rt->kind == SEM_TYPE_ERROR_UNION &&
+                   rt->data.error_union.payload_type->kind == SEM_TYPE_VOID) {
+            fprintf(emitter->output, "    li 3, 0\n");
+            fprintf(emitter->output, "    li 4, 0\n");
+        }
     }
 
-    /* Epilogue */
     fprintf(emitter->output, "L_%lu:\n", (unsigned long)emitter->epilogue_label);
     fprintf(emitter->output, "    addi 1, 1, %ld\n", (long)total_frame);
     fprintf(emitter->output, "    lwz 0, 8(1)\n");
@@ -990,21 +1569,20 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
                                TranslationUnit *unit) {
     Declaration *decl;
     StringPoolEntry *str_entry;
+    FunctionTocEntry *fn_toc;
 
     fprintf(emitter->output, "    .file \"%s\"\n",
             unit->file_path != NULL ? unit->file_path : "input.zig");
     fprintf(emitter->output, "    .machine \"ppc\"\n\n");
 
-    /* External function declarations */
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
         if (decl->kind == DECL_FUNCTION && decl->linkage == LINKAGE_EXTERN) {
             fprintf(emitter->output, "    .extern .%.*s\n",
-                    (int)decl->name.length, decl->name.data);
+                    (int)decl->emitted_name.length, decl->emitted_name.data);
         }
     }
     fprintf(emitter->output, "\n");
 
-    /* Emit all defined functions */
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
         if (decl->kind == DECL_FUNCTION && decl->data.function.body != NULL) {
             emit_function(emitter, decl);
@@ -1027,8 +1605,12 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
             if (decl->linkage == LINKAGE_EXPORT) {
                 fprintf(emitter->output, "    .globl %.*s\n",
                         (int)decl->name.length, decl->name.data);
+                fprintf(emitter->output, "%.*s:\n",
+                        (int)decl->name.length, decl->name.data);
+            } else {
+                fprintf(emitter->output, "g_%.*s:\n",
+                        (int)decl->name.length, decl->name.data);
             }
-            fprintf(emitter->output, "g_%.*s:\n", (int)decl->name.length, decl->name.data);
             if (sz == 1U) {
                 fprintf(emitter->output, "    .byte %ld\n", (long)(init_val & 0xFF));
                 fprintf(emitter->output, "    .align 2\n");
@@ -1045,7 +1627,6 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
     }
     fprintf(emitter->output, "\n");
 
-    /* Emit read-only string literal pool */
     if (emitter->first_string != NULL) {
         fprintf(emitter->output, "    .csect .rodata[RO]\n");
         fprintf(emitter->output, "    .align 2\n");
@@ -1062,7 +1643,7 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
         fprintf(emitter->output, "\n");
     }
 
-    /* Emit TOC entries for strings and globals */
+    /* Emit TOC entries for strings, globals, and function descriptors */
     fprintf(emitter->output, "    .toc\n");
     for (str_entry = emitter->first_string; str_entry != NULL; str_entry = str_entry->next) {
         fprintf(emitter->output, "T_str_%lu:\n", (unsigned long)str_entry->id);
@@ -1073,9 +1654,22 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
         if (decl->kind == DECL_VARIABLE && decl->resolved_symbol != NULL &&
             !decl->resolved_symbol->has_const_int_value) {
             fprintf(emitter->output, "T_g_%.*s:\n", (int)decl->name.length, decl->name.data);
-            fprintf(emitter->output, "    .tc g_%.*s[TC], g_%.*s\n",
-                    (int)decl->name.length, decl->name.data,
-                    (int)decl->name.length, decl->name.data);
+            if (decl->linkage == LINKAGE_EXPORT) {
+                fprintf(emitter->output, "    .tc %.*s[TC], %.*s\n",
+                        (int)decl->name.length, decl->name.data,
+                        (int)decl->name.length, decl->name.data);
+            } else {
+                fprintf(emitter->output, "    .tc g_%.*s[TC], g_%.*s\n",
+                        (int)decl->name.length, decl->name.data,
+                        (int)decl->name.length, decl->name.data);
+            }
         }
+    }
+    for (fn_toc = emitter->first_fn_toc; fn_toc != NULL; fn_toc = fn_toc->next) {
+        fprintf(emitter->output, "T_fn_%.*s:\n",
+                (int)fn_toc->emitted_name.length, fn_toc->emitted_name.data);
+        fprintf(emitter->output, "    .tc %.*s[TC], %.*s\n",
+                (int)fn_toc->emitted_name.length, fn_toc->emitted_name.data,
+                (int)fn_toc->emitted_name.length, fn_toc->emitted_name.data);
     }
 }

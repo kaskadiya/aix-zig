@@ -15,6 +15,11 @@ typedef struct StringPoolEntry {
     struct StringPoolEntry *next;
 } StringPoolEntry;
 
+typedef struct FunctionTocEntry {
+    StringSlice emitted_name;
+    struct FunctionTocEntry *next;
+} FunctionTocEntry;
+
 typedef struct LoopLabels {
     uint32_t_c89 continue_label;
     uint32_t_c89 break_label;
@@ -23,6 +28,7 @@ typedef struct LoopLabels {
 
 typedef struct DeferEntry {
     Statement *stmt;
+    bool_c89 is_errdefer;
     struct DeferEntry *next;
 } DeferEntry;
 
@@ -35,8 +41,10 @@ typedef struct PowerPcEmitter {
     uint32_t_c89 next_string_id;
     StringPoolEntry *first_string;
     StringPoolEntry *last_string;
+    FunctionTocEntry *first_fn_toc;
 
     /* Per-function emission state */
+    SemanticType *current_return_type;
     int32_t_c89 frame_size;
     int32_t_c89 temp_base_offset;
     int32_t_c89 temp_depth;

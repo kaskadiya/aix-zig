@@ -16,6 +16,7 @@ typedef enum SymbolKind {
 struct SymbolEntry {
     SymbolKind kind;
     StringSlice name;
+    StringSlice emitted_name;
     SemanticType *type;
     bool_c89 is_const;
     bool_c89 is_public;

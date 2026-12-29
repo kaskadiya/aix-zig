@@ -59,6 +59,12 @@ run_exit_test "control_flow" "tests/test_control_flow.zig" 55
 run_exit_test "structs_and_pointers" "tests/test_structs_and_pointers.zig" 30
 run_exit_test "c_interop_puts" "tests/test_c_interop.zig" 0
 run_exit_test "zig_017_builtins" "tests/test_zig_017_builtins.zig" 17
+run_exit_test "switch_expr_and_stmt" "tests/test_switch.zig" 45
+run_exit_test "for_loops_and_slices" "tests/test_for_and_slices.zig" 32
+run_exit_test "struct_methods" "tests/test_struct_methods.zig" 25
+run_exit_test "optionals" "tests/test_optionals.zig" 50
+run_exit_test "error_unions_and_errdefer" "tests/test_errors.zig" 32
+run_exit_test "function_pointers_and_stack_args" "tests/test_function_pointers.zig" 80
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"
