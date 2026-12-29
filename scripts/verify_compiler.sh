@@ -119,6 +119,7 @@ run_unit_test "std_mem_arraylist_fs_tests" "tests/test_std_mem_arraylist_fs.zig"
 run_unit_test "std_math_sort_hash_tests" "tests/test_std_math_sort_hash.zig"
 run_unit_test "std_hashmap_io_tests" "tests/test_std_hashmap_io.zig"
 run_unit_test "std_time_process_net_tests" "tests/test_std_time_process_net.zig"
+run_unit_test "std_crypto_json_tests" "tests/test_std_crypto_json.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"

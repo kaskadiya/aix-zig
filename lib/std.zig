@@ -14,6 +14,8 @@ pub const io = @import("std/io.zig");
 pub const time = @import("std/time.zig");
 pub const process = @import("std/process.zig");
 pub const net = @import("std/net.zig");
+pub const crypto = @import("std/crypto.zig");
+pub const json = @import("std/json.zig");
 
 pub const TestError = error{
     TestUnexpectedResult,
