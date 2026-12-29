@@ -1,16 +1,14 @@
-// Minimal native standard library foundation for Zig 0.17.1 on AIX 4.3.
+// Native standard library for Zig 0.17.1 on AIX 4.3.
 
-extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
-extern "c" fn malloc(size: usize) ?[*]u8;
-extern "c" fn free(ptr: [*]u8) void;
+pub const posix = @import("std/posix.zig");
+pub const fmt = @import("std/fmt.zig");
+pub const heap = @import("std/heap.zig");
 
 pub const TestError = error{
     TestUnexpectedResult,
 };
 
-pub const AllocError = error{
-    OutOfMemory,
-};
+pub const AllocError = heap.AllocError;
 
 pub fn expect(condition: bool) TestError!void {
     if (!condition) {
@@ -49,17 +47,14 @@ pub fn memCopy(comptime T: type, dest: []T, src: []const T) void {
 }
 
 pub fn writeStdout(data: []const u8) isize {
-    return write(1, data.ptr, data.len);
+    const written: usize = posix.writeFd(posix.STDOUT_FILENO, data) catch return -1;
+    return @intCast(written);
 }
 
 pub fn allocBytes(count: usize) AllocError![]u8 {
-    const raw: ?[*]u8 = malloc(count);
-    if (raw) |ptr| {
-        return ptr[0..count];
-    }
-    return error.OutOfMemory;
+    return heap.cAllocBytes(count);
 }
 
 pub fn freeBytes(slice: []u8) void {
-    free(slice.ptr);
+    heap.cFreeBytes(slice);
 }

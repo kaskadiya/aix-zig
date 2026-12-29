@@ -114,6 +114,7 @@ run_exit_test "int128_arithmetic" "tests/test_int128.zig" 42
 run_exit_test "simd_vectors_and_reduce" "tests/test_vectors.zig" 58
 run_exit_test "bit_and_math_builtins" "tests/test_bit_and_math_builtins.zig" 85
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
+run_unit_test "std_fmt_heap_posix_tests" "tests/test_std_fmt_heap_posix.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"

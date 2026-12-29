@@ -787,15 +787,27 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
                                     "type 'i0' was removed in Zig 0.17");
         }
 
-        /* Qualified type: module.TypeName */
+        /* Qualified type: module.TypeName or module.submod.TypeName */
         if (match_token(parser, TOKEN_PERIOD)) {
             Token sub_tok = parser->current;
             expect_token(parser, TOKEN_IDENTIFIER, "expected type name after '.'");
             type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
             type_expr->kind = TYPE_EXPR_QUALIFIED;
             type_expr->location = tok.location;
+            type_expr->data.qualified.base_module = NULL;
             type_expr->data.qualified.module_name = tok.lexeme;
             type_expr->data.qualified.type_name = sub_tok.lexeme;
+            while (match_token(parser, TOKEN_PERIOD)) {
+                Token next_tok = parser->current;
+                TypeExpression *outer;
+                expect_token(parser, TOKEN_IDENTIFIER, "expected type name after '.'");
+                outer = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+                outer->kind = TYPE_EXPR_QUALIFIED;
+                outer->location = tok.location;
+                outer->data.qualified.base_module = type_expr;
+                outer->data.qualified.type_name = next_tok.lexeme;
+                type_expr = outer;
+            }
             return type_expr;
         }
 

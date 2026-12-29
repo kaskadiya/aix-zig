@@ -76,9 +76,11 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
 
     switch (src->kind) {
         case TYPE_EXPR_NAMED:
-        case TYPE_EXPR_QUALIFIED:
         case TYPE_EXPR_THIS:
         case TYPE_EXPR_ANYTYPE:
+            break;
+        case TYPE_EXPR_QUALIFIED:
+            dst->data.qualified.base_module = ast_clone_type_expr(arena, src->data.qualified.base_module);
             break;
         case TYPE_EXPR_TYPEOF:
         case TYPE_EXPR_SYNTH_TYPE:

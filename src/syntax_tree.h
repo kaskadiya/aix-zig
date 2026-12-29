@@ -77,6 +77,7 @@ struct TypeExpression {
             StringSlice name;
         } named;
         struct {
+            struct TypeExpression *base_module;
             StringSlice module_name;
             StringSlice type_name;
         } qualified;

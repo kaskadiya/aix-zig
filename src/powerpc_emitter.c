@@ -967,9 +967,23 @@ static void emit_binary_64(PowerPcEmitter *emitter, Expression *expr) {
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
             break;
         }
+        case BINARY_REMAINDER:
+            fprintf(emitter->output, "    %s 7, 4, 6\n", is_signed ? "divw" : "divwu");
+            fprintf(emitter->output, "    mullw 7, 7, 6\n");
+            fprintf(emitter->output, "    subf 4, 7, 4\n");
+            if (is_signed) {
+                fprintf(emitter->output, "    srawi 3, 4, 31\n");
+            } else {
+                fprintf(emitter->output, "    li 3, 0\n");
+            }
+            break;
         default:
             fprintf(emitter->output, "    %s 4, 4, 6\n", is_signed ? "divw" : "divwu");
-            fprintf(emitter->output, "    li 3, 0\n");
+            if (is_signed) {
+                fprintf(emitter->output, "    srawi 3, 4, 31\n");
+            } else {
+                fprintf(emitter->output, "    li 3, 0\n");
+            }
             break;
     }
 }
@@ -1257,6 +1271,7 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
         string_slice_equals_cstr(name, "@truncate") ||
         string_slice_equals_cstr(name, "@bitCast") ||
         string_slice_equals_cstr(name, "@ptrCast") ||
+        string_slice_equals_cstr(name, "@alignCast") ||
         string_slice_equals_cstr(name, "@intFromPtr") ||
         string_slice_equals_cstr(name, "@ptrFromInt") ||
         string_slice_equals_cstr(name, "@backingInt") ||
@@ -2962,13 +2977,18 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
         fprintf(emitter->output, "    mflr 0\n");
         fprintf(emitter->output, "    stw 0, 8(1)\n");
         fprintf(emitter->output, "    stwu 1, -64(1)\n");
-        for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
-            if (decl->kind == DECL_TEST) {
-                fprintf(emitter->output, "    bl .%.*s\n",
-                        (int)decl->emitted_name.length, decl->emitted_name.data);
-                fprintf(emitter->output, "    nop\n");
-                fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
-                fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_fail);
+        {
+            uint32_t_c89 test_idx = 0U;
+            for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+                if (decl->kind == DECL_TEST) {
+                    test_idx += 1U;
+                    fprintf(emitter->output, "    bl .%.*s\n",
+                            (int)decl->emitted_name.length, decl->emitted_name.data);
+                    fprintf(emitter->output, "    nop\n");
+                    fprintf(emitter->output, "    li 3, %lu\n", (unsigned long)test_idx);
+                    fprintf(emitter->output, "    cmpwi 0, 4, 0\n");
+                    fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_fail);
+                }
             }
         }
         fprintf(emitter->output, "    li 3, 0\n");
@@ -2977,7 +2997,6 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
         fprintf(emitter->output, "    mtlr 0\n");
         fprintf(emitter->output, "    blr\n");
         fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_fail);
-        fprintf(emitter->output, "    li 3, 1\n");
         fprintf(emitter->output, "    addi 1, 1, 64\n");
         fprintf(emitter->output, "    lwz 0, 8(1)\n");
         fprintf(emitter->output, "    mtlr 0\n");
