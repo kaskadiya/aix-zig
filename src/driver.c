@@ -10,6 +10,15 @@
 #include "powerpc_emitter.h"
 #include "semantic_analyzer.h"
 
+typedef enum DriverMode {
+    DRIVER_MODE_BUILD_EXE = 0,
+    DRIVER_MODE_BUILD_OBJ,
+    DRIVER_MODE_BUILD_LIB,
+    DRIVER_MODE_EMIT_ASM,
+    DRIVER_MODE_RUN_EXE,
+    DRIVER_MODE_RUN_TEST
+} DriverMode;
+
 static char *read_entire_file(const char *path, size_t *out_length) {
     FILE *fp;
     long file_size;
@@ -52,26 +61,41 @@ static char *read_entire_file(const char *path, size_t *out_length) {
 
 static void print_usage(const char *program_name) {
     fprintf(stderr,
-            "Usage: %s [-S] [--test] [-o output_file] input_file.zig\n"
-            "  -S              Emit AIX PowerPC assembly only\n"
-            "  --test          Build native test runner for 'test' blocks\n"
-            "  -o output_file  Specify output path (default: a.out or output.s)\n",
+            "Usage: %s [command] [options] input_file.zig\n"
+            "Commands:\n"
+            "  build-exe         Compile and link an AIX 4.3 executable (default)\n"
+            "  build-obj         Compile and assemble an XCOFF object file (.o)\n"
+            "  build-lib         Compile and archive a static XCOFF library (.a)\n"
+            "  run               Build and execute the program immediately\n"
+            "  test              Build and execute 'test' blocks immediately\n"
+            "  version           Display compiler version information\n",
             program_name);
+    fprintf(stderr,
+            "Options:\n"
+            "  -S                Emit AIX PowerPC assembly only\n"
+            "  -c                Assemble XCOFF object file only (same as build-obj)\n"
+            "  --test            Build native test runner for 'test' blocks\n"
+            "  -o output_file    Specify output path\n"
+            "  -L<dir>           Add library search directory for AIX ld\n"
+            "  -l<name>          Link against library (e.g. -lm)\n"
+            "  --zig-lib-dir <d> Specify standard library directory for @import(\"std\")\n"
+            "  -h, --help        Display this usage summary\n");
 }
 
-static int invoke_aix_assembler_and_linker(const char *asm_path,
-                                           const char *output_path) {
-    char obj_path[512];
+static int normalize_system_exit_code(int raw_status) {
+    if (raw_status < 0) {
+        return 1;
+    }
+    if ((raw_status & 0xFF) == 0) {
+        return (raw_status >> 8) & 0xFF;
+    }
+    return raw_status & 0xFF;
+}
+
+static int invoke_aix_assembler(const char *asm_path, const char *obj_path) {
     char command[1024];
     int status;
 
-    if (strlen(asm_path) + 4U >= sizeof(obj_path)) {
-        fprintf(stderr, "zig_compiler: output path too long\n");
-        return 1;
-    }
-    sprintf(obj_path, "%s.o", asm_path);
-
-    /* Assemble PowerPC XCOFF object file with AIX as */
     if (strlen(asm_path) + strlen(obj_path) + 32U >= sizeof(command)) {
         fprintf(stderr, "zig_compiler: assembler command too long\n");
         return 1;
@@ -82,29 +106,62 @@ static int invoke_aix_assembler_and_linker(const char *asm_path,
         fprintf(stderr, "zig_compiler: AIX assembler failed (status %d)\n", status);
         return 1;
     }
+    return 0;
+}
 
-    /* Link with AIX C runtime and libc via ld */
-    if (strlen(output_path) + strlen(obj_path) + 64U >= sizeof(command)) {
+static int invoke_aix_archiver(const char *obj_path, const char *lib_path) {
+    char command[1024];
+    int status;
+
+    if (strlen(obj_path) + strlen(lib_path) + 32U >= sizeof(command)) {
+        fprintf(stderr, "zig_compiler: archiver command too long\n");
+        return 1;
+    }
+    remove(lib_path);
+    sprintf(command, "ar rcs %s %s", lib_path, obj_path);
+    status = system(command);
+    if (status != 0) {
+        fprintf(stderr, "zig_compiler: AIX archiver failed (status %d)\n", status);
+        return 1;
+    }
+    return 0;
+}
+
+static int invoke_aix_linker(const char *obj_path,
+                             const char *output_path,
+                             const char *extra_ld_flags) {
+    char command[2048];
+    int status;
+
+    if (strlen(output_path) + strlen(obj_path) + strlen(extra_ld_flags) + 64U >= sizeof(command)) {
         fprintf(stderr, "zig_compiler: linker command too long\n");
         return 1;
     }
-    sprintf(command, "ld -o %s /lib/crt0.o %s -lc", output_path, obj_path);
+    sprintf(command, "ld -o %s /lib/crt0.o %s%s -lc", output_path, obj_path, extra_ld_flags);
     status = system(command);
     if (status != 0) {
         fprintf(stderr, "zig_compiler: AIX linker failed (status %d)\n", status);
         return 1;
     }
-
-    remove(obj_path);
     return 0;
 }
 
+static void append_ld_flag(char *buf, size_t buf_cap, const char *prefix, const char *val) {
+    size_t cur_len = strlen(buf);
+    size_t add_len = 1U + strlen(prefix) + strlen(val);
+    if (cur_len + add_len + 1U < buf_cap) {
+        sprintf(buf + cur_len, " %s%s", prefix, val);
+    }
+}
+
 int main(int argc, char **argv) {
+    DriverMode mode = DRIVER_MODE_BUILD_EXE;
     const char *input_path = NULL;
     const char *output_path = NULL;
-    bool_c89 emit_assembly_only = BOOL_FALSE;
+    const char *std_lib_dir = NULL;
     bool_c89 emit_test_runner = BOOL_FALSE;
-    int i;
+    char extra_ld_flags[1024];
+    int i = 1;
 
     char *source_buffer = NULL;
     size_t source_length = 0U;
@@ -116,13 +173,42 @@ int main(int argc, char **argv) {
     SemanticAnalyzer analyzer;
     PowerPcEmitter emitter;
     char asm_path_buffer[512];
+    char obj_path_buffer[520];
     const char *asm_path;
+    const char *final_out;
     FILE *asm_file;
     int exit_code = 0;
 
-    for (i = 1; i < argc; i += 1) {
+    extra_ld_flags[0] = '\0';
+
+    if (argc >= 2) {
+        if (strcmp(argv[1], "build-exe") == 0) {
+            mode = DRIVER_MODE_BUILD_EXE;
+            i = 2;
+        } else if (strcmp(argv[1], "build-obj") == 0) {
+            mode = DRIVER_MODE_BUILD_OBJ;
+            i = 2;
+        } else if (strcmp(argv[1], "build-lib") == 0) {
+            mode = DRIVER_MODE_BUILD_LIB;
+            i = 2;
+        } else if (strcmp(argv[1], "run") == 0) {
+            mode = DRIVER_MODE_RUN_EXE;
+            i = 2;
+        } else if (strcmp(argv[1], "test") == 0) {
+            mode = DRIVER_MODE_RUN_TEST;
+            emit_test_runner = BOOL_TRUE;
+            i = 2;
+        } else if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
+            printf("zig_compiler 0.17.1 (AIX 4.3 PowerPC 604)\n");
+            return 0;
+        }
+    }
+
+    for (; i < argc; i += 1) {
         if (strcmp(argv[i], "-S") == 0) {
-            emit_assembly_only = BOOL_TRUE;
+            mode = DRIVER_MODE_EMIT_ASM;
+        } else if (strcmp(argv[i], "-c") == 0) {
+            mode = DRIVER_MODE_BUILD_OBJ;
         } else if (strcmp(argv[i], "--test") == 0) {
             emit_test_runner = BOOL_TRUE;
         } else if (strcmp(argv[i], "-o") == 0) {
@@ -131,6 +217,28 @@ int main(int argc, char **argv) {
                 return 1;
             }
             output_path = argv[++i];
+        } else if (strcmp(argv[i], "--zig-lib-dir") == 0) {
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            std_lib_dir = argv[++i];
+        } else if (strcmp(argv[i], "-L") == 0) {
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            append_ld_flag(extra_ld_flags, sizeof(extra_ld_flags), "-L", argv[++i]);
+        } else if (argv[i][0] == '-' && argv[i][1] == 'L' && argv[i][2] != '\0') {
+            append_ld_flag(extra_ld_flags, sizeof(extra_ld_flags), "-L", argv[i] + 2);
+        } else if (strcmp(argv[i], "-l") == 0) {
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            append_ld_flag(extra_ld_flags, sizeof(extra_ld_flags), "-l", argv[++i]);
+        } else if (argv[i][0] == '-' && argv[i][1] == 'l' && argv[i][2] != '\0') {
+            append_ld_flag(extra_ld_flags, sizeof(extra_ld_flags), "-l", argv[i] + 2);
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -162,6 +270,7 @@ int main(int argc, char **argv) {
 
     if (diagnostics.error_count == 0U) {
         semantic_analyzer_initialize(&analyzer, &arena, &diagnostics);
+        analyzer.std_lib_path = std_lib_dir;
         semantic_analyzer_analyze_unit(&analyzer, unit);
     }
 
@@ -173,10 +282,23 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (emit_assembly_only) {
-        asm_path = (output_path != NULL) ? output_path : "output.s";
+    if (mode == DRIVER_MODE_EMIT_ASM) {
+        final_out = (output_path != NULL) ? output_path : "output.s";
+        asm_path = final_out;
+    } else if (mode == DRIVER_MODE_BUILD_OBJ) {
+        final_out = (output_path != NULL) ? output_path : "output.o";
+        sprintf(asm_path_buffer, "%s.s", final_out);
+        asm_path = asm_path_buffer;
+    } else if (mode == DRIVER_MODE_BUILD_LIB) {
+        final_out = (output_path != NULL) ? output_path : "liboutput.a";
+        sprintf(asm_path_buffer, "%s.s", final_out);
+        asm_path = asm_path_buffer;
+    } else if (mode == DRIVER_MODE_RUN_EXE || mode == DRIVER_MODE_RUN_TEST) {
+        final_out = (output_path != NULL) ? output_path : "/tmp/zig_run_tmp";
+        sprintf(asm_path_buffer, "%s.s", final_out);
+        asm_path = asm_path_buffer;
     } else {
-        const char *final_out = (output_path != NULL) ? output_path : "a.out";
+        final_out = (output_path != NULL) ? output_path : "a.out";
         if (strlen(final_out) + 4U >= sizeof(asm_path_buffer)) {
             fprintf(stderr, "zig_compiler: output path too long\n");
             memory_arena_release(&arena);
@@ -204,11 +326,35 @@ int main(int argc, char **argv) {
         fprintf(stderr, "zig_compiler: code generation failed with %lu error(s)\n",
                 (unsigned long)diagnostics.error_count);
         exit_code = 1;
-    } else if (!emit_assembly_only) {
-        const char *final_out = (output_path != NULL) ? output_path : "a.out";
-        exit_code = invoke_aix_assembler_and_linker(asm_path, final_out);
+    } else if (mode == DRIVER_MODE_BUILD_OBJ) {
+        exit_code = invoke_aix_assembler(asm_path, final_out);
         if (exit_code == 0) {
             remove(asm_path);
+        }
+    } else if (mode == DRIVER_MODE_BUILD_LIB) {
+        sprintf(obj_path_buffer, "%s.o", final_out);
+        exit_code = invoke_aix_assembler(asm_path, obj_path_buffer);
+        if (exit_code == 0) {
+            exit_code = invoke_aix_archiver(obj_path_buffer, final_out);
+            remove(obj_path_buffer);
+            remove(asm_path);
+        }
+    } else if (mode == DRIVER_MODE_BUILD_EXE ||
+               mode == DRIVER_MODE_RUN_EXE ||
+               mode == DRIVER_MODE_RUN_TEST) {
+        sprintf(obj_path_buffer, "%s.o", asm_path);
+        exit_code = invoke_aix_assembler(asm_path, obj_path_buffer);
+        if (exit_code == 0) {
+            exit_code = invoke_aix_linker(obj_path_buffer, final_out, extra_ld_flags);
+            remove(obj_path_buffer);
+            remove(asm_path);
+        }
+        if (exit_code == 0 && (mode == DRIVER_MODE_RUN_EXE || mode == DRIVER_MODE_RUN_TEST)) {
+            int run_status = system(final_out);
+            exit_code = normalize_system_exit_code(run_status);
+            if (output_path == NULL) {
+                remove(final_out);
+            }
         }
     }
 

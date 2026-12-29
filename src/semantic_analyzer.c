@@ -849,6 +849,61 @@ static char *read_imported_source(MemoryArena *arena, const char *path, size_t *
     return buf;
 }
 
+static bool_c89 file_exists_readable(const char *path) {
+    FILE *fp;
+    if (path == NULL || path[0] == '\0') {
+        return BOOL_FALSE;
+    }
+    fp = fopen(path, "rb");
+    if (fp != NULL) {
+        fclose(fp);
+        return BOOL_TRUE;
+    }
+    return BOOL_FALSE;
+}
+
+static char *resolve_std_module_path(SemanticAnalyzer *analyzer) {
+    char candidate[512];
+    const char *env_dir;
+    static const char *const fallback_paths[4] = {
+        "lib/std.zig",
+        "../lib/std.zig",
+        "../../lib/std.zig",
+        "/usr/local/lib/zig/std.zig"
+    };
+    size_t i;
+
+    if (analyzer->std_lib_path != NULL && analyzer->std_lib_path[0] != '\0') {
+        size_t plen = strlen(analyzer->std_lib_path);
+        if (plen >= 4U && strcmp(analyzer->std_lib_path + plen - 4U, ".zig") == 0) {
+            return memory_arena_duplicate_string(analyzer->arena, analyzer->std_lib_path, plen);
+        }
+        if (plen + 10U < sizeof(candidate)) {
+            sprintf(candidate, "%s/std.zig", analyzer->std_lib_path);
+            if (file_exists_readable(candidate)) {
+                return memory_arena_duplicate_string(analyzer->arena, candidate, strlen(candidate));
+            }
+        }
+    }
+
+    env_dir = getenv("ZIG_LIB_DIR");
+    if (env_dir != NULL && env_dir[0] != '\0' && strlen(env_dir) + 10U < sizeof(candidate)) {
+        sprintf(candidate, "%s/std.zig", env_dir);
+        if (file_exists_readable(candidate)) {
+            return memory_arena_duplicate_string(analyzer->arena, candidate, strlen(candidate));
+        }
+    }
+
+    for (i = 0U; i < 4U; i += 1U) {
+        if (file_exists_readable(fallback_paths[i])) {
+            return memory_arena_duplicate_string(analyzer->arena,
+                                                 fallback_paths[i],
+                                                 strlen(fallback_paths[i]));
+        }
+    }
+    return memory_arena_duplicate_string(analyzer->arena, "lib/std.zig", 11U);
+}
+
 static SemanticType *load_imported_module(SemanticAnalyzer *analyzer,
                                           const char *rel_path,
                                           SourceLocation loc) {
@@ -866,7 +921,11 @@ static SemanticType *load_imported_module(SemanticAnalyzer *analyzer,
     Declaration *decl;
     char mod_prefix[32];
 
-    full_path = resolve_import_path(analyzer->arena, analyzer->current_file_path, rel_path);
+    if (strcmp(rel_path, "std") == 0) {
+        full_path = resolve_std_module_path(analyzer);
+    } else {
+        full_path = resolve_import_path(analyzer->arena, analyzer->current_file_path, rel_path);
+    }
     for (cached = analyzer->first_module; cached != NULL; cached = cached->next) {
         if (strcmp(cached->path, full_path) == 0) {
             return cached->module_type;

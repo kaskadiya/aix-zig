@@ -122,6 +122,60 @@ run_unit_test "std_time_process_net_tests" "tests/test_std_time_process_net.zig"
 run_unit_test "std_crypto_json_tests" "tests/test_std_crypto_json.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 
+# Verify CLI subcommands (build-exe, build-obj, build-lib, run, test) and @import("std")
+if "$COMPILER" build-exe -o "$OUT_DIR/cli_std_exe" tests/test_cli_and_std_import.zig; then
+    set +e
+    "$OUT_DIR/cli_std_exe"
+    cli_rc=$?
+    set -e
+    if [ "$cli_rc" -eq 77 ]; then
+        echo "PASS: cli_build_exe_and_std_import (exit 77)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: cli_build_exe_and_std_import (expected 77, got $cli_rc)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+else
+    echo "FAIL: cli_build_exe_and_std_import (build failed)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+if "$COMPILER" build-obj -o "$OUT_DIR/cli_std_obj.o" tests/test_cli_and_std_import.zig && [ -f "$OUT_DIR/cli_std_obj.o" ]; then
+    echo "PASS: cli_build_obj_xcoff"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: cli_build_obj_xcoff"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+if "$COMPILER" build-lib -o "$OUT_DIR/libcli_std.a" tests/test_cli_and_std_import.zig && [ -f "$OUT_DIR/libcli_std.a" ]; then
+    echo "PASS: cli_build_lib_archive"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: cli_build_lib_archive"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+set +e
+"$COMPILER" run tests/test_cli_and_std_import.zig
+run_rc=$?
+set -e
+if [ "$run_rc" -eq 77 ]; then
+    echo "PASS: cli_run_subcommand (exit 77)"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: cli_run_subcommand (expected 77, got $run_rc)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+if "$COMPILER" test tests/test_unit_blocks.zig; then
+    echo "PASS: cli_test_subcommand"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: cli_test_subcommand"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1

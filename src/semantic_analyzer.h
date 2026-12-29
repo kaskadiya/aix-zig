@@ -41,6 +41,7 @@ typedef struct SemanticAnalyzer {
     LexicalScope *global_scope;
     LexicalScope *current_scope;
     const char *current_file_path;
+    const char *std_lib_path;
 
     /* Global error ID table */
     ErrorNameEntry *first_error_name;
