@@ -1,0 +1,67 @@
+#!/bin/sh
+# Execute native AIX 4.3 verification tests for zig_compiler.
+set -eu
+
+COMPILER="${COMPILER:-build/zig_compiler}"
+OUT_DIR="build/test_artifacts"
+mkdir -p "$OUT_DIR"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+run_exit_test() {
+    test_name="$1"
+    source_file="$2"
+    expected_status="$3"
+    bin_path="$OUT_DIR/$test_name"
+
+    if ! "$COMPILER" -o "$bin_path" "$source_file"; then
+        echo "FAIL: $test_name (compilation failed)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+        return
+    fi
+
+    set +e
+    "$bin_path"
+    actual_status=$?
+    set -e
+
+    if [ "$actual_status" -eq "$expected_status" ]; then
+        echo "PASS: $test_name (exit $actual_status)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: $test_name (expected exit $expected_status, got $actual_status)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+}
+
+run_reject_test() {
+    test_name="$1"
+    source_file="$2"
+    asm_path="$OUT_DIR/$test_name.s"
+
+    set +e
+    "$COMPILER" -S -o "$asm_path" "$source_file" 2>/dev/null
+    status=$?
+    set -e
+
+    if [ "$status" -ne 0 ]; then
+        echo "PASS: $test_name (rejected as expected)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: $test_name (expected compilation error)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+}
+
+run_exit_test "arithmetic" "tests/test_arithmetic.zig" 42
+run_exit_test "control_flow" "tests/test_control_flow.zig" 55
+run_exit_test "structs_and_pointers" "tests/test_structs_and_pointers.zig" 30
+run_exit_test "c_interop_puts" "tests/test_c_interop.zig" 0
+run_exit_test "zig_017_builtins" "tests/test_zig_017_builtins.zig" 17
+run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
+
+echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    exit 1
+fi
