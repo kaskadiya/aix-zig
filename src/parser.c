@@ -509,6 +509,11 @@ static TypeExpression *parse_function_type(Parser *parser, SourceLocation loc) {
         (void)parse_expression(parser);
         expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after calling convention");
     }
+    if (match_token(parser, TOKEN_KEYWORD_LINKSECTION)) {
+        expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'linksection'");
+        (void)parse_expression(parser);
+        expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after linksection");
+    }
 
     type_expr->data.function_type.return_type = parse_type_expression(parser);
     return type_expr;
@@ -820,6 +825,11 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
 
 static TypeExpression *parse_type_expression(Parser *parser) {
     TypeExpression *base = parse_primary_type_expression(parser);
+
+    /* Error set merging: ErrorA || ErrorB */
+    while (match_token(parser, TOKEN_PIPE_PIPE)) {
+        (void)parse_primary_type_expression(parser);
+    }
 
     if (match_token(parser, TOKEN_BANG)) {
         TypeExpression *eu;
@@ -1581,6 +1591,8 @@ static Expression *parse_multiplicative_expression(Parser *parser) {
             left = make_binary_expr(parser, BINARY_MULTIPLY, left, parse_unary_expression(parser), loc);
         } else if (match_token(parser, TOKEN_ASTERISK_PERCENT)) {
             left = make_binary_expr(parser, BINARY_MULTIPLY_WRAP, left, parse_unary_expression(parser), loc);
+        } else if (match_token(parser, TOKEN_ASTERISK_PIPE)) {
+            left = make_binary_expr(parser, BINARY_MULTIPLY_SAT, left, parse_unary_expression(parser), loc);
         } else if (match_token(parser, TOKEN_SLASH)) {
             left = make_binary_expr(parser, BINARY_DIVIDE, left, parse_unary_expression(parser), loc);
         } else if (match_token(parser, TOKEN_PERCENT)) {
@@ -1606,12 +1618,16 @@ static Expression *parse_additive_expression(Parser *parser) {
             left = make_binary_expr(parser, BINARY_ADD, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_PLUS_PERCENT)) {
             left = make_binary_expr(parser, BINARY_ADD_WRAP, left, parse_multiplicative_expression(parser), loc);
+        } else if (match_token(parser, TOKEN_PLUS_PIPE)) {
+            left = make_binary_expr(parser, BINARY_ADD_SAT, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_PLUS_PLUS)) {
             left = make_binary_expr(parser, BINARY_CONCAT, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_MINUS)) {
             left = make_binary_expr(parser, BINARY_SUBTRACT, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_MINUS_PERCENT)) {
             left = make_binary_expr(parser, BINARY_SUBTRACT_WRAP, left, parse_multiplicative_expression(parser), loc);
+        } else if (match_token(parser, TOKEN_MINUS_PIPE)) {
+            left = make_binary_expr(parser, BINARY_SUBTRACT_SAT, left, parse_multiplicative_expression(parser), loc);
         } else {
             break;
         }
@@ -1627,6 +1643,8 @@ static Expression *parse_shift_expression(Parser *parser) {
         SourceLocation loc = parser->current.location;
         if (match_token(parser, TOKEN_SHIFT_LEFT)) {
             left = make_binary_expr(parser, BINARY_SHIFT_LEFT, left, parse_additive_expression(parser), loc);
+        } else if (match_token(parser, TOKEN_SHIFT_LEFT_PIPE)) {
+            left = make_binary_expr(parser, BINARY_SHIFT_LEFT_SAT, left, parse_additive_expression(parser), loc);
         } else if (match_token(parser, TOKEN_SHIFT_RIGHT)) {
             left = make_binary_expr(parser, BINARY_SHIFT_RIGHT, left, parse_additive_expression(parser), loc);
         } else {
@@ -1656,6 +1674,53 @@ static Expression *parse_bitwise_expression(Parser *parser) {
     return left;
 }
 
+static Statement *parse_noreturn_fallback_stmt(Parser *parser) {
+    SourceLocation loc = parser->current.location;
+    Statement *stmt;
+
+    if (match_token(parser, TOKEN_KEYWORD_RETURN)) {
+        stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
+        stmt->kind = STMT_RETURN;
+        stmt->location = loc;
+        if (!check_token(parser, TOKEN_SEMICOLON) &&
+            !check_token(parser, TOKEN_RIGHT_PAREN) &&
+            !check_token(parser, TOKEN_RIGHT_BRACE) &&
+            !check_token(parser, TOKEN_COMMA)) {
+            stmt->data.return_stmt.value = parse_expression(parser);
+        }
+        return stmt;
+    }
+    if (match_token(parser, TOKEN_KEYWORD_BREAK)) {
+        stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
+        stmt->kind = STMT_BREAK;
+        stmt->location = loc;
+        if (match_token(parser, TOKEN_COLON)) {
+            Token lbl_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected label after ':' in break");
+            stmt->data.break_stmt.target_label = lbl_tok.lexeme;
+        }
+        if (!check_token(parser, TOKEN_SEMICOLON) &&
+            !check_token(parser, TOKEN_RIGHT_PAREN) &&
+            !check_token(parser, TOKEN_RIGHT_BRACE) &&
+            !check_token(parser, TOKEN_COMMA)) {
+            stmt->data.break_stmt.value = parse_expression(parser);
+        }
+        return stmt;
+    }
+    if (match_token(parser, TOKEN_KEYWORD_CONTINUE)) {
+        stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
+        stmt->kind = STMT_CONTINUE;
+        stmt->location = loc;
+        if (match_token(parser, TOKEN_COLON)) {
+            Token lbl_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected label after ':' in continue");
+            stmt->data.continue_stmt.target_label = lbl_tok.lexeme;
+        }
+        return stmt;
+    }
+    return NULL;
+}
+
 static Expression *parse_orelse_catch_expression(Parser *parser) {
     Expression *left = parse_bitwise_expression(parser);
 
@@ -1663,14 +1728,23 @@ static Expression *parse_orelse_catch_expression(Parser *parser) {
         SourceLocation loc = parser->current.location;
         if (match_token(parser, TOKEN_KEYWORD_ORELSE)) {
             Expression *expr;
+            Statement *nr_stmt;
             expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
             expr->kind = EXPR_ORELSE;
             expr->location = loc;
             expr->data.orelse_expr.left = left;
-            expr->data.orelse_expr.right = parse_bitwise_expression(parser);
+            nr_stmt = parse_noreturn_fallback_stmt(parser);
+            if (nr_stmt != NULL) {
+                expr->data.orelse_expr.fallback_stmt = nr_stmt;
+            } else if (check_token(parser, TOKEN_LEFT_BRACE)) {
+                expr->data.orelse_expr.fallback_stmt = parse_block(parser);
+            } else {
+                expr->data.orelse_expr.right = parse_bitwise_expression(parser);
+            }
             left = expr;
         } else if (match_token(parser, TOKEN_KEYWORD_CATCH)) {
             Expression *expr;
+            Statement *nr_stmt;
             expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
             expr->kind = EXPR_CATCH;
             expr->location = loc;
@@ -1682,7 +1756,10 @@ static Expression *parse_orelse_catch_expression(Parser *parser) {
                 expr->data.catch_expr.has_capture = BOOL_TRUE;
                 expr->data.catch_expr.capture_name = cap_tok.lexeme;
             }
-            if (check_token(parser, TOKEN_LEFT_BRACE)) {
+            nr_stmt = parse_noreturn_fallback_stmt(parser);
+            if (nr_stmt != NULL) {
+                expr->data.catch_expr.fallback_stmt = nr_stmt;
+            } else if (check_token(parser, TOKEN_LEFT_BRACE)) {
                 expr->data.catch_expr.fallback_stmt = parse_block(parser);
             } else {
                 expr->data.catch_expr.fallback_expr = parse_bitwise_expression(parser);
@@ -1755,16 +1832,20 @@ static bool_c89 token_to_assign_operator(TokenKind kind, AssignmentOperator *out
         case TOKEN_EQUAL:                *out_op = ASSIGN_SIMPLE;        return BOOL_TRUE;
         case TOKEN_PLUS_EQUAL:           *out_op = ASSIGN_ADD;           return BOOL_TRUE;
         case TOKEN_PLUS_PERCENT_EQUAL:   *out_op = ASSIGN_ADD_WRAP;      return BOOL_TRUE;
+        case TOKEN_PLUS_PIPE_EQUAL:      *out_op = ASSIGN_ADD_SAT;       return BOOL_TRUE;
         case TOKEN_MINUS_EQUAL:          *out_op = ASSIGN_SUBTRACT;      return BOOL_TRUE;
         case TOKEN_MINUS_PERCENT_EQUAL:  *out_op = ASSIGN_SUBTRACT_WRAP; return BOOL_TRUE;
+        case TOKEN_MINUS_PIPE_EQUAL:     *out_op = ASSIGN_SUBTRACT_SAT;  return BOOL_TRUE;
         case TOKEN_ASTERISK_EQUAL:       *out_op = ASSIGN_MULTIPLY;      return BOOL_TRUE;
         case TOKEN_ASTERISK_PERCENT_EQUAL: *out_op = ASSIGN_MULTIPLY_WRAP; return BOOL_TRUE;
+        case TOKEN_ASTERISK_PIPE_EQUAL:  *out_op = ASSIGN_MULTIPLY_SAT;  return BOOL_TRUE;
         case TOKEN_SLASH_EQUAL:          *out_op = ASSIGN_DIVIDE;        return BOOL_TRUE;
         case TOKEN_PERCENT_EQUAL:        *out_op = ASSIGN_REMAINDER;     return BOOL_TRUE;
         case TOKEN_AMPERSAND_EQUAL:      *out_op = ASSIGN_BITWISE_AND;   return BOOL_TRUE;
         case TOKEN_PIPE_EQUAL:           *out_op = ASSIGN_BITWISE_OR;    return BOOL_TRUE;
         case TOKEN_CARET_EQUAL:          *out_op = ASSIGN_BITWISE_XOR;   return BOOL_TRUE;
         case TOKEN_SHIFT_LEFT_EQUAL:     *out_op = ASSIGN_SHIFT_LEFT;    return BOOL_TRUE;
+        case TOKEN_SHIFT_LEFT_PIPE_EQUAL: *out_op = ASSIGN_SHIFT_LEFT_SAT; return BOOL_TRUE;
         case TOKEN_SHIFT_RIGHT_EQUAL:    *out_op = ASSIGN_SHIFT_RIGHT;   return BOOL_TRUE;
         default:                         return BOOL_FALSE;
     }
@@ -2093,6 +2174,7 @@ static Declaration *parse_function_declaration(Parser *parser,
             is_comptime = BOOL_TRUE;
             decl->data.function.has_comptime_params = BOOL_TRUE;
         }
+        (void)match_token(parser, TOKEN_KEYWORD_NOALIAS);
         param_tok = parser->current;
         if (!expect_token(parser, TOKEN_IDENTIFIER, "expected parameter name")) {
             break;
@@ -2128,6 +2210,11 @@ static Declaration *parse_function_declaration(Parser *parser,
         (void)parse_expression(parser);
         expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after calling convention");
     }
+    if (match_token(parser, TOKEN_KEYWORD_LINKSECTION)) {
+        expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'linksection'");
+        (void)parse_expression(parser);
+        expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after linksection");
+    }
 
     decl->data.function.return_type = parse_type_expression(parser);
 
@@ -2146,6 +2233,8 @@ static bool_c89 is_type_definition_start(const Parser *parser) {
            check_token(parser, TOKEN_KEYWORD_ENUM) ||
            check_token(parser, TOKEN_KEYWORD_OPAQUE) ||
            check_token(parser, TOKEN_KEYWORD_ERROR) ||
+           (check_token(parser, TOKEN_IDENTIFIER) &&
+            peek_next_token((Parser *)parser).kind == TOKEN_PIPE_PIPE) ||
            (check_token(parser, TOKEN_KEYWORD_EXTERN) &&
             (peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_STRUCT ||
              peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_UNION)) ||
@@ -2161,6 +2250,9 @@ static Declaration *parse_top_level_declaration(Parser *parser) {
     if (match_token(parser, TOKEN_KEYWORD_PUB)) {
         is_public = BOOL_TRUE;
     }
+
+    (void)match_token(parser, TOKEN_KEYWORD_THREADLOCAL);
+    (void)match_token(parser, TOKEN_KEYWORD_NOINLINE);
 
     if (match_token(parser, TOKEN_KEYWORD_EXPORT)) {
         linkage = LINKAGE_EXPORT;

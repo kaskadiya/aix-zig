@@ -132,6 +132,12 @@ static bool_c89 type_is_three_word(const SemanticType *type) {
     return type != NULL && type->kind == SEM_TYPE_ERROR_UNION && type->size_bytes == 12U;
 }
 
+static bool_c89 type_uses_sret(const SemanticType *type) {
+    return type != NULL && (type->kind == SEM_TYPE_STRUCT ||
+                            type->kind == SEM_TYPE_UNION ||
+                            type->kind == SEM_TYPE_ARRAY);
+}
+
 static bool_c89 type_is_signed_int(const SemanticType *type) {
     if (type == NULL) {
         return BOOL_TRUE;
@@ -554,6 +560,12 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         (target_type->kind == SEM_TYPE_STRUCT ||
          target_type->kind == SEM_TYPE_UNION ||
          target_type->kind == SEM_TYPE_ARRAY)) {
+        if (init_expr->kind == EXPR_CALL) {
+            emitter->pending_call_sret_frame_offset = local_frame_offset;
+            emit_expression(emitter, init_expr);
+            emitter->pending_call_sret_frame_offset = -1;
+            return;
+        }
         emit_lvalue_address(emitter, init_expr);
         fprintf(emitter->output, "    mr 4, 3\n");
         fprintf(emitter->output, "    addi 3, 31, %ld\n", (long)local_frame_offset);
@@ -1017,6 +1029,126 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
     emit_load_immediate(emitter, 3, 0);
 }
 
+static void emit_saturating_op(PowerPcEmitter *emitter,
+                               BinaryOperator op,
+                               const SemanticType *type) {
+    uint32_t_c89 bits = (type != NULL && type->kind == SEM_TYPE_INTEGER)
+                            ? type->data.integer.bit_width
+                            : 32U;
+    bool_c89 is_signed = type_is_signed_int(type);
+    uint32_t_c89 lbl_done = allocate_label(emitter);
+    uint32_t_c89 lbl_hi = allocate_label(emitter);
+    uint32_t_c89 lbl_lo = allocate_label(emitter);
+
+    if (!is_signed) {
+        uint32_t_c89 max_val = (bits >= 32U) ? 0xFFFFFFFFU : ((1U << bits) - 1U);
+        if (op == BINARY_ADD_SAT) {
+            fprintf(emitter->output, "    add 5, 3, 4\n");
+            if (bits < 32U) {
+                emit_load_immediate(emitter, 6, (int32_t_c89)max_val);
+                fprintf(emitter->output, "    cmplw 0, 5, 6\n");
+                fprintf(emitter->output, "    bgt L_%lu\n", (unsigned long)lbl_hi);
+                fprintf(emitter->output, "    mr 3, 5\n");
+                fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            } else {
+                fprintf(emitter->output, "    cmplw 0, 5, 3\n");
+                fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_hi);
+                fprintf(emitter->output, "    mr 3, 5\n");
+                fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            }
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_hi);
+            emit_load_immediate(emitter, 3, (int32_t_c89)max_val);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        } else if (op == BINARY_SUBTRACT_SAT) {
+            fprintf(emitter->output, "    cmplw 0, 3, 4\n");
+            fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_lo);
+            fprintf(emitter->output, "    subf 3, 4, 3\n");
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_lo);
+            fprintf(emitter->output, "    li 3, 0\n");
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        } else if (op == BINARY_MULTIPLY_SAT) {
+            fprintf(emitter->output, "    mulhwu 6, 3, 4\n");
+            fprintf(emitter->output, "    mullw 5, 3, 4\n");
+            fprintf(emitter->output, "    cmpwi 0, 6, 0\n");
+            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_hi);
+            if (bits < 32U) {
+                emit_load_immediate(emitter, 6, (int32_t_c89)max_val);
+                fprintf(emitter->output, "    cmplw 0, 5, 6\n");
+                fprintf(emitter->output, "    bgt L_%lu\n", (unsigned long)lbl_hi);
+            }
+            fprintf(emitter->output, "    mr 3, 5\n");
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_hi);
+            emit_load_immediate(emitter, 3, (int32_t_c89)max_val);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        } else {
+            /* BINARY_SHIFT_LEFT_SAT */
+            fprintf(emitter->output, "    slw 5, 3, 4\n");
+            fprintf(emitter->output, "    srw 6, 5, 4\n");
+            fprintf(emitter->output, "    cmplw 0, 6, 3\n");
+            fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_hi);
+            if (bits < 32U) {
+                emit_load_immediate(emitter, 6, (int32_t_c89)max_val);
+                fprintf(emitter->output, "    cmplw 0, 5, 6\n");
+                fprintf(emitter->output, "    bgt L_%lu\n", (unsigned long)lbl_hi);
+            }
+            fprintf(emitter->output, "    mr 3, 5\n");
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_hi);
+            emit_load_immediate(emitter, 3, (int32_t_c89)max_val);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        }
+    } else {
+        int32_t_c89 max_val = (bits >= 32U) ? 2147483647 : (int32_t_c89)((1U << (bits - 1U)) - 1U);
+        int32_t_c89 min_val = (bits >= 32U) ? (-2147483647 - 1) : (-(int32_t_c89)(1U << (bits - 1U)));
+
+        if (op == BINARY_ADD_SAT) {
+            fprintf(emitter->output, "    add 5, 3, 4\n");
+        } else if (op == BINARY_SUBTRACT_SAT) {
+            fprintf(emitter->output, "    subf 5, 4, 3\n");
+        } else if (op == BINARY_MULTIPLY_SAT) {
+            fprintf(emitter->output, "    mullw 5, 3, 4\n");
+        } else {
+            fprintf(emitter->output, "    slw 5, 3, 4\n");
+        }
+        if (bits < 32U) {
+            emit_load_immediate(emitter, 6, max_val);
+            fprintf(emitter->output, "    cmpw 0, 5, 6\n");
+            fprintf(emitter->output, "    bgt L_%lu\n", (unsigned long)lbl_hi);
+            emit_load_immediate(emitter, 6, min_val);
+            fprintf(emitter->output, "    cmpw 0, 5, 6\n");
+            fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_lo);
+            fprintf(emitter->output, "    mr 3, 5\n");
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_hi);
+            emit_load_immediate(emitter, 3, max_val);
+            fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_lo);
+            emit_load_immediate(emitter, 3, min_val);
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+        } else {
+            /* 32-bit signed add/sub overflow detection via sign bits */
+            if (op == BINARY_ADD_SAT) {
+                fprintf(emitter->output, "    xor 6, 3, 5\n");
+                fprintf(emitter->output, "    xor 7, 4, 5\n");
+                fprintf(emitter->output, "    and. 6, 6, 7\n");
+                fprintf(emitter->output, "    bge L_%lu\n", (unsigned long)lbl_done);
+                fprintf(emitter->output, "    cmpwi 0, 3, 0\n");
+                fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_lo);
+                emit_load_immediate(emitter, 5, max_val);
+                fprintf(emitter->output, "    b L_%lu\n", (unsigned long)lbl_done);
+                fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_lo);
+                emit_load_immediate(emitter, 5, min_val);
+                fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+                fprintf(emitter->output, "    mr 3, 5\n");
+            } else {
+                fprintf(emitter->output, "    mr 3, 5\n");
+            }
+        }
+    }
+}
+
 static void emit_comparison(PowerPcEmitter *emitter,
                             BinaryOperator op,
                             bool_c89 is_signed) {
@@ -1229,6 +1361,26 @@ static void emit_call(PowerPcEmitter *emitter, Expression *expr) {
 
     if (fn_type != NULL) {
         param = fn_type->data.function.first_param;
+    }
+
+    /* Hidden sret pointer in r3 when calling a function returning struct/union/array */
+    if (fn_type != NULL && type_uses_sret(fn_type->data.function.return_type)) {
+        int32_t_c89 toff = emitter->temp_base_offset + emitter->temp_depth * 4;
+        int32_t_c89 dst_frame_off = emitter->pending_call_sret_frame_offset;
+        if (dst_frame_off < 0) {
+            /* Allocate temporary space on temp stack for discarded/intermediate sret */
+            uint32_t_c89 words = (fn_type->data.function.return_type->size_bytes + 3U) / 4U;
+            if (words < 1U) words = 1U;
+            dst_frame_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+            emitter->temp_depth += (int32_t_c89)words;
+            toff = emitter->temp_base_offset + emitter->temp_depth * 4;
+        }
+        fprintf(emitter->output, "    addi 3, 31, %ld\n", (long)dst_frame_off);
+        emit_push_reg(emitter, 3);
+        slots[slot_count].is_float = BOOL_FALSE;
+        slots[slot_count].reg_index = gpr_idx++;
+        slots[slot_count].temp_offset = toff;
+        slot_count += 1U;
     }
 
     if (expr->data.call.is_method_call) {
@@ -1525,6 +1677,12 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                         fprintf(emitter->output, "    add 3, 3, 4\n");
                         emit_mask_narrow_int(emitter, expr->resolved_type);
                         break;
+                    case BINARY_ADD_SAT:
+                    case BINARY_SUBTRACT_SAT:
+                    case BINARY_MULTIPLY_SAT:
+                    case BINARY_SHIFT_LEFT_SAT:
+                        emit_saturating_op(emitter, op, expr->resolved_type);
+                        break;
                     case BINARY_SUBTRACT:
                         fprintf(emitter->output, "    subf 3, 4, 3\n");
                         break;
@@ -1633,7 +1791,11 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             emit_expression(emitter, expr->data.orelse_expr.left);
             fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_ptr_opt ? 3 : 4);
             fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_done);
-            emit_expression(emitter, expr->data.orelse_expr.right);
+            if (expr->data.orelse_expr.fallback_stmt != NULL) {
+                emit_statement(emitter, expr->data.orelse_expr.fallback_stmt);
+            } else if (expr->data.orelse_expr.right != NULL) {
+                emit_expression(emitter, expr->data.orelse_expr.right);
+            }
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
             break;
         }
@@ -2216,6 +2378,32 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
 
         case STMT_RETURN: {
             bool_c89 returning_error = BOOL_FALSE;
+            if (stmt->data.return_stmt.value != NULL &&
+                type_uses_sret(emitter->current_return_type) &&
+                emitter->current_sret_slot_offset >= 0) {
+                Expression *rval = stmt->data.return_stmt.value;
+                int32_t_c89 sret_off = AIX_LOCAL_BASE_OFFSET + emitter->current_sret_slot_offset;
+                if (rval->kind == EXPR_STRUCT_INITIALIZER) {
+                    /* Initialize fields into temporary slot, then copy to *sret_ptr */
+                    int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+                    uint32_t_c89 words = (emitter->current_return_type->size_bytes + 3U) / 4U;
+                    emitter->temp_depth += (int32_t_c89)words;
+                    emit_initializer_into_addr(emitter, rval, tmp_off, emitter->current_return_type);
+                    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)sret_off);
+                    fprintf(emitter->output, "    addi 4, 31, %ld\n", (long)tmp_off);
+                    emit_copy_bytes(emitter, 3, 4, emitter->current_return_type->size_bytes);
+                    emitter->temp_depth -= (int32_t_c89)words;
+                } else {
+                    emit_lvalue_address(emitter, rval);
+                    fprintf(emitter->output, "    mr 4, 3\n");
+                    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)sret_off);
+                    emit_copy_bytes(emitter, 3, 4, emitter->current_return_type->size_bytes);
+                }
+                emit_active_defers(emitter, NULL, BOOL_FALSE);
+                fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)sret_off);
+                fprintf(emitter->output, "    b L_%lu\n", (unsigned long)emitter->epilogue_label);
+                break;
+            }
             if (stmt->data.return_stmt.value != NULL) {
                 if (stmt->data.return_stmt.value->resolved_type != NULL &&
                     stmt->data.return_stmt.value->resolved_type->kind == SEM_TYPE_ERROR_SET) {
@@ -2322,6 +2510,8 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     total_frame = (total_frame + 15) & ~15;
 
     emitter->current_return_type = decl->resolved_symbol->type->data.function.return_type;
+    emitter->current_sret_slot_offset = decl->data.function.sret_slot_offset;
+    emitter->pending_call_sret_frame_offset = -1;
     emitter->frame_size = total_frame;
     emitter->temp_base_offset = AIX_LOCAL_BASE_OFFSET + decl->data.function.local_frame_bytes;
     emitter->temp_depth = 0;
@@ -2347,6 +2537,11 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     fprintf(emitter->output, "    stw 31, -4(1)\n");
     fprintf(emitter->output, "    stwu 1, %ld(1)\n", (long)(-total_frame));
     fprintf(emitter->output, "    mr 31, 1\n");
+
+    if (emitter->current_sret_slot_offset >= 0) {
+        int32_t_c89 sret_off = AIX_LOCAL_BASE_OFFSET + emitter->current_sret_slot_offset;
+        fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)sret_off);
+    }
 
     for (param = decl->data.function.first_param; param != NULL; param = param->next) {
         SymbolEntry *psym = param->resolved_symbol;

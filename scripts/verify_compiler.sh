@@ -105,6 +105,9 @@ run_exit_test "multiline_strings_and_sentinel_slices" "tests/test_strings_and_sl
 run_exit_test "typeinfo_and_field" "tests/test_typeinfo_and_field.zig" 78
 run_exit_test "opaque_align_volatile" "tests/test_opaque_align_volatile.zig" 53
 run_exit_test "inline_powerpc_asm" "tests/test_inline_asm.zig" 57
+run_exit_test "struct_sret_by_value" "tests/test_sret_structs.zig" 36
+run_exit_test "saturating_arithmetic" "tests/test_saturating_ops.zig" 87
+run_exit_test "error_merge_and_noreturn" "tests/test_error_merge_noreturn.zig" 51
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 

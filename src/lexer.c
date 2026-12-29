@@ -148,6 +148,7 @@ const char *token_kind_name(TokenKind kind) {
         case TOKEN_AMPERSAND: return "&";
         case TOKEN_AMPERSAND_EQUAL: return "&=";
         case TOKEN_PIPE: return "|";
+        case TOKEN_PIPE_PIPE: return "||";
         case TOKEN_PIPE_EQUAL: return "|=";
         case TOKEN_CARET: return "^";
         case TOKEN_CARET_EQUAL: return "^=";
@@ -564,6 +565,9 @@ Token lexer_next_token(Lexer *lexer) {
             return make_token(TOKEN_AMPERSAND, start, lexer->cursor, loc);
 
         case '|':
+            if (match_char(lexer, '|')) {
+                return make_token(TOKEN_PIPE_PIPE, start, lexer->cursor, loc);
+            }
             if (match_char(lexer, '=')) {
                 return make_token(TOKEN_PIPE_EQUAL, start, lexer->cursor, loc);
             }

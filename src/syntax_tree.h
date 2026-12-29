@@ -194,17 +194,21 @@ typedef enum UnaryOperator {
 typedef enum BinaryOperator {
     BINARY_ADD = 0,
     BINARY_ADD_WRAP,
+    BINARY_ADD_SAT,
     BINARY_CONCAT,
     BINARY_SUBTRACT,
     BINARY_SUBTRACT_WRAP,
+    BINARY_SUBTRACT_SAT,
     BINARY_MULTIPLY,
     BINARY_MULTIPLY_WRAP,
+    BINARY_MULTIPLY_SAT,
     BINARY_DIVIDE,
     BINARY_REMAINDER,
     BINARY_BITWISE_AND,
     BINARY_BITWISE_OR,
     BINARY_BITWISE_XOR,
     BINARY_SHIFT_LEFT,
+    BINARY_SHIFT_LEFT_SAT,
     BINARY_SHIFT_RIGHT,
     BINARY_EQUAL,
     BINARY_NOT_EQUAL,
@@ -346,6 +350,7 @@ struct Expression {
         struct {
             Expression *left;
             Expression *right;
+            Statement *fallback_stmt; /* for orelse return / break / unreachable */
         } orelse_expr;
         struct {
             Expression *operand;
@@ -415,16 +420,20 @@ typedef enum AssignmentOperator {
     ASSIGN_SIMPLE = 0,
     ASSIGN_ADD,
     ASSIGN_ADD_WRAP,
+    ASSIGN_ADD_SAT,
     ASSIGN_SUBTRACT,
     ASSIGN_SUBTRACT_WRAP,
+    ASSIGN_SUBTRACT_SAT,
     ASSIGN_MULTIPLY,
     ASSIGN_MULTIPLY_WRAP,
+    ASSIGN_MULTIPLY_SAT,
     ASSIGN_DIVIDE,
     ASSIGN_REMAINDER,
     ASSIGN_BITWISE_AND,
     ASSIGN_BITWISE_OR,
     ASSIGN_BITWISE_XOR,
     ASSIGN_SHIFT_LEFT,
+    ASSIGN_SHIFT_LEFT_SAT,
     ASSIGN_SHIFT_RIGHT
 } AssignmentOperator;
 
@@ -553,6 +562,7 @@ struct Declaration {
             TypeExpression *return_type;
             Statement *body; /* NULL for extern fn */
             int32_t_c89 local_frame_bytes;
+            int32_t_c89 sret_slot_offset;
         } function;
         struct {
             bool_c89 is_const;

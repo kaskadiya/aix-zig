@@ -61,6 +61,8 @@ typedef struct PowerPcEmitter {
 
     /* Per-function emission state */
     SemanticType *current_return_type;
+    int32_t_c89 current_sret_slot_offset;
+    int32_t_c89 pending_call_sret_frame_offset;
     int32_t_c89 frame_size;
     int32_t_c89 temp_base_offset;
     int32_t_c89 temp_depth;

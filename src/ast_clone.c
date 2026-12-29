@@ -236,6 +236,7 @@ Expression *ast_clone_expression(MemoryArena *arena, const Expression *src) {
         case EXPR_ORELSE:
             dst->data.orelse_expr.left = ast_clone_expression(arena, src->data.orelse_expr.left);
             dst->data.orelse_expr.right = ast_clone_expression(arena, src->data.orelse_expr.right);
+            dst->data.orelse_expr.fallback_stmt = ast_clone_statement(arena, src->data.orelse_expr.fallback_stmt);
             break;
         case EXPR_TRY:
             dst->data.try_expr.operand = ast_clone_expression(arena, src->data.try_expr.operand);

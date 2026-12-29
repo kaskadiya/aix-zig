@@ -2292,7 +2292,11 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             SemanticType *payload_t = (lt->kind == SEM_TYPE_OPTIONAL)
                                           ? lt->data.optional_type.child_type
                                           : lt;
-            (void)analyze_expression(analyzer, expr->data.orelse_expr.right, payload_t);
+            if (expr->data.orelse_expr.fallback_stmt != NULL) {
+                analyze_statement(analyzer, expr->data.orelse_expr.fallback_stmt);
+            } else if (expr->data.orelse_expr.right != NULL) {
+                (void)analyze_expression(analyzer, expr->data.orelse_expr.right, payload_t);
+            }
             result = payload_t;
             break;
         }
@@ -3067,6 +3071,16 @@ static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl)
     analyzer->current_local_bytes = 0;
     analyzer->loop_depth = 0U;
     analyzer->current_label = NULL;
+    decl->data.function.sret_slot_offset = -1;
+
+    /* Reserve hidden sret pointer in r3 for functions returning struct/union/array by value */
+    if (analyzer->current_return_type != NULL &&
+        (analyzer->current_return_type->kind == SEM_TYPE_STRUCT ||
+         analyzer->current_return_type->kind == SEM_TYPE_UNION ||
+         analyzer->current_return_type->kind == SEM_TYPE_ARRAY)) {
+        decl->data.function.sret_slot_offset = allocate_raw_word(analyzer);
+        gpr_index = 1U;
+    }
 
     push_scope(analyzer);
 
