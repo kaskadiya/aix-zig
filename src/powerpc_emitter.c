@@ -706,6 +706,25 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
                 fprintf(emitter->output, "    lwz 3, 8(11)\n    lwz 4, 8(12)\n    subfe 5, 4, 3\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 8));
                 fprintf(emitter->output, "    lwz 3, 4(11)\n    lwz 4, 4(12)\n    subfe 5, 4, 3\n    stw 5, %ld(31)\n", (long)(local_frame_offset + 4));
                 fprintf(emitter->output, "    lwz 3, 0(11)\n    lwz 4, 0(12)\n    subfe 5, 4, 3\n    stw 5, %ld(31)\n", (long)local_frame_offset);
+            } else if (init_expr->data.binary.op == BINARY_MULTIPLY || init_expr->data.binary.op == BINARY_MULTIPLY_WRAP) {
+                emitter->uses_int128_mul = BOOL_TRUE;
+                emit_fp_addr(emitter, 3, local_frame_offset);
+                emit_fp_load_word(emitter, 4, lslot);
+                emit_fp_load_word(emitter, 5, rslot);
+                fprintf(emitter->output, "    bl .__zig_mul128\n");
+                fprintf(emitter->output, "    nop\n");
+            } else if (init_expr->data.binary.op == BINARY_DIVIDE || init_expr->data.binary.op == BINARY_REMAINDER) {
+                int mode = (init_expr->data.binary.op == BINARY_REMAINDER) ? 1 : 0;
+                if (type_is_signed_int(target_type)) {
+                    mode += 2;
+                }
+                emitter->uses_int128_div = BOOL_TRUE;
+                emit_fp_addr(emitter, 3, local_frame_offset);
+                emit_fp_load_word(emitter, 4, lslot);
+                emit_fp_load_word(emitter, 5, rslot);
+                fprintf(emitter->output, "    li 6, %d\n", mode);
+                fprintf(emitter->output, "    bl .__zig_divmod128\n");
+                fprintf(emitter->output, "    nop\n");
             } else {
                 const char *bw = (init_expr->data.binary.op == BINARY_BITWISE_AND) ? "and" :
                                  (init_expr->data.binary.op == BINARY_BITWISE_OR)  ? "or"  : "xor";
@@ -3186,6 +3205,89 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
         fprintf(emitter->output, "    lwz 0, 8(1)\n");
         fprintf(emitter->output, "    mtlr 0\n");
         fprintf(emitter->output, "    blr\n\n");
+    }
+
+    if (emitter->uses_int128_mul) {
+        /* Leaf 128-bit multiply: r3=dst, r4=a, r5=b (big-endian 4 words) */
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".__zig_mul128:\n");
+        fprintf(emitter->output, "    lwz 10, 12(4)\n    lwz 11, 12(5)\n");
+        fprintf(emitter->output, "    mullw 6, 10, 11\n    mulhwu 7, 10, 11\n");
+        fprintf(emitter->output, "    li 8, 0\n    li 9, 0\n");
+        fprintf(emitter->output, "    lwz 11, 8(5)\n");
+        fprintf(emitter->output, "    mullw 0, 10, 11\n    mulhwu 12, 10, 11\n");
+        fprintf(emitter->output, "    addc 7, 7, 0\n    adde 8, 8, 12\n    addze 9, 9\n");
+        fprintf(emitter->output, "    lwz 10, 8(4)\n    lwz 11, 12(5)\n");
+        fprintf(emitter->output, "    mullw 0, 10, 11\n    mulhwu 12, 10, 11\n");
+        fprintf(emitter->output, "    addc 7, 7, 0\n    adde 8, 8, 12\n    addze 9, 9\n");
+        fprintf(emitter->output, "    lwz 10, 12(4)\n    lwz 11, 4(5)\n");
+        fprintf(emitter->output, "    mullw 0, 10, 11\n    mulhwu 12, 10, 11\n");
+        fprintf(emitter->output, "    addc 8, 8, 0\n    adde 9, 9, 12\n");
+        fprintf(emitter->output, "    lwz 10, 8(4)\n    lwz 11, 8(5)\n");
+        fprintf(emitter->output, "    mullw 0, 10, 11\n    mulhwu 12, 10, 11\n");
+        fprintf(emitter->output, "    addc 8, 8, 0\n    adde 9, 9, 12\n");
+        fprintf(emitter->output, "    lwz 10, 4(4)\n    lwz 11, 12(5)\n");
+        fprintf(emitter->output, "    mullw 0, 10, 11\n    mulhwu 12, 10, 11\n");
+        fprintf(emitter->output, "    addc 8, 8, 0\n    adde 9, 9, 12\n");
+        fprintf(emitter->output, "    lwz 10, 12(4)\n    lwz 11, 0(5)\n    mullw 0, 10, 11\n    add 9, 9, 0\n");
+        fprintf(emitter->output, "    lwz 10, 8(4)\n    lwz 11, 4(5)\n    mullw 0, 10, 11\n    add 9, 9, 0\n");
+        fprintf(emitter->output, "    lwz 10, 4(4)\n    lwz 11, 8(5)\n    mullw 0, 10, 11\n    add 9, 9, 0\n");
+        fprintf(emitter->output, "    lwz 10, 0(4)\n    lwz 11, 12(5)\n    mullw 0, 10, 11\n    add 9, 9, 0\n");
+        fprintf(emitter->output, "    stw 9, 0(3)\n    stw 8, 4(3)\n    stw 7, 8(3)\n    stw 6, 12(3)\n");
+        fprintf(emitter->output, "    blr\n\n");
+    }
+
+    if (emitter->uses_int128_div) {
+        /* 128-bit div/rem: r3=dst, r4=a, r5=b, r6=mode (0=udiv,1=urem,2=sdiv,3=srem) */
+        fprintf(emitter->output, "    .csect .text[PR]\n");
+        fprintf(emitter->output, "    .align 2\n");
+        fprintf(emitter->output, ".__zig_divmod128:\n");
+        fprintf(emitter->output, "    stwu 1, -128(1)\n");
+        fprintf(emitter->output, "    stw 3, 24(1)\n    stw 6, 28(1)\n");
+        fprintf(emitter->output, "    stw 14, 32(1)\n    stw 15, 36(1)\n    stw 16, 40(1)\n    stw 17, 44(1)\n");
+        fprintf(emitter->output, "    stw 18, 48(1)\n    stw 19, 52(1)\n    stw 20, 56(1)\n    stw 21, 60(1)\n");
+        fprintf(emitter->output, "    stw 22, 64(1)\n    stw 23, 68(1)\n    stw 24, 72(1)\n    stw 25, 76(1)\n");
+        fprintf(emitter->output, "    lwz 14, 0(4)\n    lwz 15, 4(4)\n    lwz 16, 8(4)\n    lwz 17, 12(4)\n");
+        fprintf(emitter->output, "    lwz 18, 0(5)\n    lwz 19, 4(5)\n    lwz 20, 8(5)\n    lwz 21, 12(5)\n");
+        fprintf(emitter->output, "    li 22, 0\n    li 23, 0\n    li 24, 0\n    li 25, 0\n");
+        fprintf(emitter->output, "    li 7, 0\n    li 8, 0\n");
+        fprintf(emitter->output, "    cmpwi 0, 6, 2\n    blt L_div128_unsigned\n");
+        fprintf(emitter->output, "    cmpwi 0, 14, 0\n    bge L_div128_apos\n");
+        fprintf(emitter->output, "    subfic 17, 17, 0\n    subfze 16, 16\n    subfze 15, 15\n    subfze 14, 14\n");
+        fprintf(emitter->output, "    xori 7, 7, 1\n    li 8, 1\n");
+        fprintf(emitter->output, "L_div128_apos:\n");
+        fprintf(emitter->output, "    cmpwi 0, 18, 0\n    bge L_div128_unsigned\n");
+        fprintf(emitter->output, "    subfic 21, 21, 0\n    subfze 20, 20\n    subfze 19, 19\n    subfze 18, 18\n");
+        fprintf(emitter->output, "    xori 7, 7, 1\n");
+        fprintf(emitter->output, "L_div128_unsigned:\n");
+        fprintf(emitter->output, "    li 0, 128\n    mtctr 0\n");
+        fprintf(emitter->output, "L_div128_loop:\n");
+        fprintf(emitter->output, "    addc 17, 17, 17\n    adde 16, 16, 16\n    adde 15, 15, 15\n    adde 14, 14, 14\n");
+        fprintf(emitter->output, "    adde 25, 25, 25\n    adde 24, 24, 24\n    adde 23, 23, 23\n    adde 22, 22, 22\n");
+        fprintf(emitter->output, "    subfc 12, 21, 25\n    subfe 11, 20, 24\n    subfe 10, 19, 23\n    subfe 9, 18, 22\n");
+        fprintf(emitter->output, "    li 0, 0\n    addze 0, 0\n    cmpwi 0, 0, 0\n    beq L_div128_next\n");
+        fprintf(emitter->output, "    mr 22, 9\n    mr 23, 10\n    mr 24, 11\n    mr 25, 12\n");
+        fprintf(emitter->output, "    ori 17, 17, 1\n");
+        fprintf(emitter->output, "L_div128_next:\n");
+        fprintf(emitter->output, "    bdnz L_div128_loop\n");
+        fprintf(emitter->output, "    lwz 3, 24(1)\n    lwz 6, 28(1)\n");
+        fprintf(emitter->output, "    andi. 0, 6, 1\n    bne L_div128_ret_rem\n");
+        fprintf(emitter->output, "    cmpwi 0, 7, 0\n    beq L_div128_store_q\n");
+        fprintf(emitter->output, "    subfic 17, 17, 0\n    subfze 16, 16\n    subfze 15, 15\n    subfze 14, 14\n");
+        fprintf(emitter->output, "L_div128_store_q:\n");
+        fprintf(emitter->output, "    stw 14, 0(3)\n    stw 15, 4(3)\n    stw 16, 8(3)\n    stw 17, 12(3)\n");
+        fprintf(emitter->output, "    b L_div128_done\n");
+        fprintf(emitter->output, "L_div128_ret_rem:\n");
+        fprintf(emitter->output, "    cmpwi 0, 8, 0\n    beq L_div128_store_r\n");
+        fprintf(emitter->output, "    subfic 25, 25, 0\n    subfze 24, 24\n    subfze 23, 23\n    subfze 22, 22\n");
+        fprintf(emitter->output, "L_div128_store_r:\n");
+        fprintf(emitter->output, "    stw 22, 0(3)\n    stw 23, 4(3)\n    stw 24, 8(3)\n    stw 25, 12(3)\n");
+        fprintf(emitter->output, "L_div128_done:\n");
+        fprintf(emitter->output, "    lwz 14, 32(1)\n    lwz 15, 36(1)\n    lwz 16, 40(1)\n    lwz 17, 44(1)\n");
+        fprintf(emitter->output, "    lwz 18, 48(1)\n    lwz 19, 52(1)\n    lwz 20, 56(1)\n    lwz 21, 60(1)\n");
+        fprintf(emitter->output, "    lwz 22, 64(1)\n    lwz 23, 68(1)\n    lwz 24, 72(1)\n    lwz 25, 76(1)\n");
+        fprintf(emitter->output, "    addi 1, 1, 128\n    blr\n\n");
     }
 
     /* Emit global variables in .data[RW] */
