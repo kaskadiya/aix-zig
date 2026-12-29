@@ -16,7 +16,8 @@ pub fn alignForward(addr: usize, alignment: usize) usize {
 }
 
 pub fn cAllocBytes(count: usize) AllocError![]u8 {
-    const raw: ?[*]u8 = malloc(count);
+    const req: usize = if (count == 0) 1 else count;
+    const raw: ?[*]u8 = malloc(req);
     if (raw) |ptr| {
         return ptr[0..count];
     }

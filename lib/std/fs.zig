@@ -56,6 +56,7 @@ pub const File = struct {
             return error.FileTooBig;
         }
         const buf: []u8 = try heap.cAllocBytes(total_size);
+        errdefer heap.cFreeBytes(buf);
         var offset: usize = 0;
         while (offset < total_size) {
             const n: usize = try self.read(buf[offset..total_size]);

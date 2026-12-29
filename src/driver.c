@@ -285,20 +285,16 @@ int main(int argc, char **argv) {
     if (mode == DRIVER_MODE_EMIT_ASM) {
         final_out = (output_path != NULL) ? output_path : "output.s";
         asm_path = final_out;
-    } else if (mode == DRIVER_MODE_BUILD_OBJ) {
-        final_out = (output_path != NULL) ? output_path : "output.o";
-        sprintf(asm_path_buffer, "%s.s", final_out);
-        asm_path = asm_path_buffer;
-    } else if (mode == DRIVER_MODE_BUILD_LIB) {
-        final_out = (output_path != NULL) ? output_path : "liboutput.a";
-        sprintf(asm_path_buffer, "%s.s", final_out);
-        asm_path = asm_path_buffer;
-    } else if (mode == DRIVER_MODE_RUN_EXE || mode == DRIVER_MODE_RUN_TEST) {
-        final_out = (output_path != NULL) ? output_path : "/tmp/zig_run_tmp";
-        sprintf(asm_path_buffer, "%s.s", final_out);
-        asm_path = asm_path_buffer;
     } else {
-        final_out = (output_path != NULL) ? output_path : "a.out";
+        if (mode == DRIVER_MODE_BUILD_OBJ) {
+            final_out = (output_path != NULL) ? output_path : "output.o";
+        } else if (mode == DRIVER_MODE_BUILD_LIB) {
+            final_out = (output_path != NULL) ? output_path : "liboutput.a";
+        } else if (mode == DRIVER_MODE_RUN_EXE || mode == DRIVER_MODE_RUN_TEST) {
+            final_out = (output_path != NULL) ? output_path : "/tmp/zig_run_tmp";
+        } else {
+            final_out = (output_path != NULL) ? output_path : "a.out";
+        }
         if (strlen(final_out) + 4U >= sizeof(asm_path_buffer)) {
             fprintf(stderr, "zig_compiler: output path too long\n");
             memory_arena_release(&arena);
