@@ -411,6 +411,22 @@ Token lexer_next_token(Lexer *lexer) {
     }
 
     if (ch == '@') {
+        /* Escaped identifier: @"struct", @"enum", @"union", etc. */
+        if (peek_char(lexer) == '"') {
+            const char *ident_start;
+            advance_char(lexer); /* '"' */
+            ident_start = lexer->cursor;
+            while (!is_at_end(lexer) && peek_char(lexer) != '"' && peek_char(lexer) != '\n') {
+                advance_char(lexer);
+            }
+            {
+                const char *ident_end = lexer->cursor;
+                if (peek_char(lexer) == '"') {
+                    advance_char(lexer);
+                }
+                return make_token(TOKEN_IDENTIFIER, ident_start, ident_end, loc);
+            }
+        }
         if (is_identifier_start(peek_char(lexer))) {
             while (!is_at_end(lexer) && is_identifier_continue(peek_char(lexer))) {
                 advance_char(lexer);

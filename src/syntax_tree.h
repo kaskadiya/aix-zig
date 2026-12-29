@@ -25,6 +25,7 @@ typedef enum TypeExpressionKind {
     TYPE_EXPR_STRUCT,
     TYPE_EXPR_UNION,
     TYPE_EXPR_ENUM,
+    TYPE_EXPR_OPAQUE,
     TYPE_EXPR_OPTIONAL,
     TYPE_EXPR_ERROR_SET,
     TYPE_EXPR_ERROR_UNION,
@@ -43,6 +44,7 @@ typedef enum PointerKind {
 typedef struct StructFieldDecl {
     StringSlice name;
     TypeExpression *type_expr;
+    Expression *align_expr; /* optional align(N) */
     SourceLocation location;
     struct StructFieldDecl *next;
 } StructFieldDecl;
@@ -84,7 +86,9 @@ struct TypeExpression {
         struct {
             PointerKind pointer_kind;
             bool_c89 is_const;
+            bool_c89 is_volatile;
             bool_c89 has_zero_sentinel;
+            Expression *align_expr; /* optional align(N) */
             TypeExpression *element_type;
         } pointer;
         struct {
@@ -117,6 +121,9 @@ struct TypeExpression {
             EnumVariantDecl *first_variant;
             uint32_t_c89 variant_count;
         } enum_type;
+        struct {
+            Declaration *first_decl; /* methods on opaque type */
+        } opaque_type;
         struct {
             TypeExpression *child_type;
         } optional_type;
@@ -171,6 +178,7 @@ typedef enum ExpressionKind {
     EXPR_IF,
     EXPR_SWITCH,
     EXPR_LABELED_BLOCK,
+    EXPR_INLINE_ASM,
     EXPR_STRUCT_INITIALIZER,
     EXPR_ARRAY_INITIALIZER
 } ExpressionKind;
@@ -234,6 +242,15 @@ typedef struct SwitchProng {
     struct SwitchProng *next;
 } SwitchProng;
 
+typedef struct AsmOperand {
+    StringSlice symbolic_name;
+    StringSlice constraint;
+    bool_c89 is_return_type;
+    TypeExpression *return_type_expr;
+    Expression *operand_expr;
+    struct AsmOperand *next;
+} AsmOperand;
+
 struct Expression {
     ExpressionKind kind;
     SourceLocation location;
@@ -295,11 +312,14 @@ struct Expression {
         } call;
         struct {
             StringSlice builtin_name;
-            TypeExpression *type_arg; /* used by @as, @sizeOf, @alignOf, @fromBackingInt, @hasDecl, @hasField */
+            TypeExpression *type_arg; /* used by @as, @sizeOf, @alignOf, @fromBackingInt, @hasDecl, @hasField, @typeInfo */
             ExpressionListItem *first_arg;
             uint32_t_c89 arg_count;
             bool_c89 has_const_bool_result;
             bool_c89 const_bool_result;
+            bool_c89 has_const_int_result;
+            int32_t_c89 const_int_result;
+            SemanticType *typeinfo_subject;
         } builtin_call;
         struct {
             Expression *base;
@@ -351,6 +371,13 @@ struct Expression {
             StringSlice label;
             Statement *body;
         } labeled_block;
+        struct {
+            bool_c89 is_volatile;
+            const char *template_bytes;
+            size_t template_length;
+            AsmOperand *first_output;
+            AsmOperand *first_input;
+        } inline_asm;
         struct {
             TypeExpression *type_expr; /* NULL for anonymous .{ ... } */
             FieldInitializer *first_field;
@@ -414,6 +441,7 @@ struct Statement {
             bool_c89 is_const;
             StringSlice name;
             TypeExpression *type_expr; /* optional */
+            Expression *align_expr;    /* optional align(N) */
             Expression *initializer;
             SymbolEntry *resolved_symbol;
         } var_decl;
@@ -529,6 +557,7 @@ struct Declaration {
         struct {
             bool_c89 is_const;
             TypeExpression *type_expr;
+            Expression *align_expr; /* optional align(N) */
             Expression *initializer;
         } variable;
         struct {

@@ -32,6 +32,7 @@ static StructFieldDecl *clone_struct_fields(MemoryArena *arena, const StructFiel
         f->name = curr->name;
         f->location = curr->location;
         f->type_expr = ast_clone_type_expr(arena, curr->type_expr);
+        f->align_expr = ast_clone_expression(arena, curr->align_expr);
         if (tail == NULL) {
             head = f;
         } else {
@@ -86,6 +87,7 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
             dst->data.type_call.first_arg = clone_expr_list(arena, src->data.type_call.first_arg);
             break;
         case TYPE_EXPR_POINTER:
+            dst->data.pointer.align_expr = ast_clone_expression(arena, src->data.pointer.align_expr);
             dst->data.pointer.element_type = ast_clone_type_expr(arena, src->data.pointer.element_type);
             break;
         case TYPE_EXPR_SLICE:
@@ -119,6 +121,18 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
             dst->data.enum_type.backing_type = ast_clone_type_expr(arena, src->data.enum_type.backing_type);
             dst->data.enum_type.first_variant = clone_enum_variants(arena, src->data.enum_type.first_variant);
             break;
+        case TYPE_EXPR_OPAQUE: {
+            Declaration *dtail = NULL;
+            const Declaration *m;
+            dst->data.opaque_type.first_decl = NULL;
+            for (m = src->data.opaque_type.first_decl; m != NULL; m = m->next) {
+                Declaration *cm = ast_clone_declaration(arena, m);
+                if (dtail == NULL) dst->data.opaque_type.first_decl = cm;
+                else dtail->next = cm;
+                dtail = cm;
+            }
+            break;
+        }
         case TYPE_EXPR_OPTIONAL:
             dst->data.optional_type.child_type = ast_clone_type_expr(arena, src->data.optional_type.child_type);
             break;
@@ -275,6 +289,33 @@ Expression *ast_clone_expression(MemoryArena *arena, const Expression *src) {
         case EXPR_LABELED_BLOCK:
             dst->data.labeled_block.body = ast_clone_statement(arena, src->data.labeled_block.body);
             break;
+        case EXPR_INLINE_ASM: {
+            AsmOperand *otail = NULL;
+            AsmOperand *itail = NULL;
+            const AsmOperand *op;
+            dst->data.inline_asm.first_output = NULL;
+            dst->data.inline_asm.first_input = NULL;
+            for (op = src->data.inline_asm.first_output; op != NULL; op = op->next) {
+                AsmOperand *cop = (AsmOperand *)memory_arena_allocate_zeroed(arena, sizeof(AsmOperand));
+                memcpy(cop, op, sizeof(AsmOperand));
+                cop->next = NULL;
+                cop->return_type_expr = ast_clone_type_expr(arena, op->return_type_expr);
+                cop->operand_expr = ast_clone_expression(arena, op->operand_expr);
+                if (otail == NULL) dst->data.inline_asm.first_output = cop;
+                else otail->next = cop;
+                otail = cop;
+            }
+            for (op = src->data.inline_asm.first_input; op != NULL; op = op->next) {
+                AsmOperand *cop = (AsmOperand *)memory_arena_allocate_zeroed(arena, sizeof(AsmOperand));
+                memcpy(cop, op, sizeof(AsmOperand));
+                cop->next = NULL;
+                cop->operand_expr = ast_clone_expression(arena, op->operand_expr);
+                if (itail == NULL) dst->data.inline_asm.first_input = cop;
+                else itail->next = cop;
+                itail = cop;
+            }
+            break;
+        }
         case EXPR_STRUCT_INITIALIZER: {
             FieldInitializer *ftail = NULL;
             const FieldInitializer *fi;
@@ -330,6 +371,7 @@ Statement *ast_clone_statement(MemoryArena *arena, const Statement *src) {
         }
         case STMT_VARIABLE_DECL:
             dst->data.var_decl.type_expr = ast_clone_type_expr(arena, src->data.var_decl.type_expr);
+            dst->data.var_decl.align_expr = ast_clone_expression(arena, src->data.var_decl.align_expr);
             dst->data.var_decl.initializer = ast_clone_expression(arena, src->data.var_decl.initializer);
             dst->data.var_decl.resolved_symbol = NULL;
             break;
@@ -409,6 +451,7 @@ Declaration *ast_clone_declaration(MemoryArena *arena, const Declaration *src) {
         dst->data.function.body = ast_clone_statement(arena, src->data.function.body);
     } else if (src->kind == DECL_VARIABLE) {
         dst->data.variable.type_expr = ast_clone_type_expr(arena, src->data.variable.type_expr);
+        dst->data.variable.align_expr = ast_clone_expression(arena, src->data.variable.align_expr);
         dst->data.variable.initializer = ast_clone_expression(arena, src->data.variable.initializer);
     } else if (src->kind == DECL_TYPE_ALIAS) {
         dst->data.type_alias.aliased_type = ast_clone_type_expr(arena, src->data.type_alias.aliased_type);

@@ -12,7 +12,7 @@
  *   88..(1)    : local variables, then expression temporary stack
  */
 #define AIX_CALLER_STACK_ARG_OFFSET 56
-#define AIX_LOCAL_BASE_OFFSET       88
+#define AIX_LOCAL_BASE_OFFSET       96
 #define TEMP_STACK_SLOT_COUNT       128
 #define TEMP_STACK_BYTES            (TEMP_STACK_SLOT_COUNT * 4)
 
@@ -877,6 +877,11 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
 
     if (expr->data.builtin_call.has_const_bool_result) {
         emit_load_immediate(emitter, 3, expr->data.builtin_call.const_bool_result ? 1 : 0);
+        return;
+    }
+
+    if (expr->data.builtin_call.has_const_int_result) {
+        emit_load_immediate(emitter, 3, expr->data.builtin_call.const_int_result);
         return;
     }
 
@@ -1755,6 +1760,97 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_end);
 
             emitter->current_loop = labels.parent;
+            break;
+        }
+
+        case EXPR_INLINE_ASM: {
+            AsmOperand *op;
+            StringSlice reg_names[12];
+            int reg_nums[12];
+            uint32_t_c89 binding_count = 0U;
+            int32_t_c89 in_slots[8];
+            uint32_t_c89 in_count = 0U;
+            uint32_t_c89 i;
+            const char *p;
+            const char *end;
+
+            /* Assign r3 for output, r4..r11 for inputs */
+            if (expr->data.inline_asm.first_output != NULL && binding_count < 12U) {
+                reg_names[binding_count] = expr->data.inline_asm.first_output->symbolic_name;
+                reg_nums[binding_count] = 3;
+                binding_count += 1U;
+            }
+            for (op = expr->data.inline_asm.first_input;
+                 op != NULL && in_count < 8U && binding_count < 12U;
+                 op = op->next) {
+                emit_expression(emitter, op->operand_expr);
+                in_slots[in_count] = emitter->temp_base_offset + emitter->temp_depth * 4;
+                emit_push_r3(emitter);
+                reg_names[binding_count] = op->symbolic_name;
+                reg_nums[binding_count] = (int)(4U + in_count);
+                binding_count += 1U;
+                in_count += 1U;
+            }
+
+            /* Load evaluated inputs into r4..r11 */
+            for (i = 0U; i < in_count; i += 1U) {
+                fprintf(emitter->output, "    lwz %d, %ld(31)\n",
+                        (int)(4U + i), (long)in_slots[i]);
+            }
+            emitter->temp_depth -= (int32_t_c89)in_count;
+
+            /* Emit template with %[name] substituted by AIX PowerPC register numbers */
+            p = expr->data.inline_asm.template_bytes;
+            end = (p != NULL) ? (p + expr->data.inline_asm.template_length) : NULL;
+            if (p != NULL && p < end) {
+                fprintf(emitter->output, "    ");
+                while (p < end) {
+                    if (p[0] == '%' && p + 2 < end && p[1] == '[') {
+                        const char *nstart = p + 2;
+                        const char *nend = nstart;
+                        while (nend < end && *nend != ']') {
+                            nend += 1;
+                        }
+                        if (nend < end && *nend == ']') {
+                            StringSlice key;
+                            bool_c89 matched = BOOL_FALSE;
+                            key.data = nstart;
+                            key.length = (size_t)(nend - nstart);
+                            for (i = 0U; i < binding_count; i += 1U) {
+                                if (string_slice_equals(reg_names[i], key)) {
+                                    fprintf(emitter->output, "%d", reg_nums[i]);
+                                    matched = BOOL_TRUE;
+                                    break;
+                                }
+                            }
+                            if (!matched) {
+                                fprintf(emitter->output, "3");
+                            }
+                            p = nend + 1;
+                            continue;
+                        }
+                    }
+                    if (*p == '\n') {
+                        fprintf(emitter->output, "\n    ");
+                    } else {
+                        fputc(*p, emitter->output);
+                    }
+                    p += 1;
+                }
+                fprintf(emitter->output, "\n");
+            }
+
+            /* Store output to variable binding if not (-> Type) */
+            if (expr->data.inline_asm.first_output != NULL &&
+                !expr->data.inline_asm.first_output->is_return_type &&
+                expr->data.inline_asm.first_output->operand_expr != NULL) {
+                Expression *dst = expr->data.inline_asm.first_output->operand_expr;
+                emit_push_r3(emitter);
+                emit_lvalue_address(emitter, dst);
+                fprintf(emitter->output, "    mr 5, 3\n");
+                emit_pop_into(emitter, 3);
+                emit_store_to_addr_reg(emitter, 3, 5, 0, dst->resolved_type);
+            }
             break;
         }
 

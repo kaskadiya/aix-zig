@@ -102,6 +102,9 @@ run_exit_test "comptime_blocks_and_inline_for" "tests/test_comptime_inline_for.z
 run_exit_test "tuples" "tests/test_tuples.zig" 46
 run_exit_test "narrow_bitwidth_integers" "tests/test_narrow_ints.zig" 129
 run_exit_test "multiline_strings_and_sentinel_slices" "tests/test_strings_and_slices.zig" 24
+run_exit_test "typeinfo_and_field" "tests/test_typeinfo_and_field.zig" 78
+run_exit_test "opaque_align_volatile" "tests/test_opaque_align_volatile.zig" 53
+run_exit_test "inline_powerpc_asm" "tests/test_inline_asm.zig" 57
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 

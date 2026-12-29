@@ -280,16 +280,25 @@ static SymbolEntry *define_symbol(SemanticAnalyzer *analyzer,
     return entry;
 }
 
-static int32_t_c89 allocate_local_storage(SemanticAnalyzer *analyzer, SemanticType *type) {
+static int32_t_c89 allocate_local_storage_aligned(SemanticAnalyzer *analyzer,
+                                                  SemanticType *type,
+                                                  uint32_t_c89 explicit_align) {
     uint32_t_c89 size = (type->size_bytes < 4U) ? 4U : type->size_bytes;
     uint32_t_c89 align = (type->align_bytes < 4U) ? 4U : type->align_bytes;
     int32_t_c89 offset;
 
+    if (explicit_align > align) {
+        align = explicit_align;
+    }
     analyzer->current_local_bytes =
         (int32_t_c89)align_up_u32((uint32_t_c89)analyzer->current_local_bytes, align);
     offset = analyzer->current_local_bytes;
     analyzer->current_local_bytes += (int32_t_c89)size;
     return offset;
+}
+
+static int32_t_c89 allocate_local_storage(SemanticAnalyzer *analyzer, SemanticType *type) {
+    return allocate_local_storage_aligned(analyzer, type, 0U);
 }
 
 static int32_t_c89 allocate_raw_word(SemanticAnalyzer *analyzer) {
@@ -420,7 +429,14 @@ static bool_c89 evaluate_constant_int(SemanticAnalyzer *analyzer,
                 default:                   return BOOL_FALSE;
             }
         }
+        case EXPR_ENUM_LITERAL:
+            *out_value = expr->data.enum_literal.resolved_value;
+            return BOOL_TRUE;
         case EXPR_BUILTIN_CALL: {
+            if (expr->data.builtin_call.has_const_int_result) {
+                *out_value = expr->data.builtin_call.const_int_result;
+                return BOOL_TRUE;
+            }
             if (string_slice_equals_cstr(expr->data.builtin_call.builtin_name, "@sizeOf") &&
                 expr->data.builtin_call.type_arg != NULL) {
                 SemanticType *t = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
@@ -893,6 +909,13 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
                                        type_expr->data.pointer.is_const,
                                        type_expr->data.pointer.has_zero_sentinel,
                                        elem);
+            result->data.pointer.is_volatile = type_expr->data.pointer.is_volatile;
+            if (type_expr->data.pointer.align_expr != NULL) {
+                int32_t_c89 aval = 0;
+                if (evaluate_constant_int(analyzer, type_expr->data.pointer.align_expr, &aval) && aval > 0) {
+                    result->data.pointer.pointee_align = (uint32_t_c89)aval;
+                }
+            }
             break;
         }
         case TYPE_EXPR_SLICE: {
@@ -945,9 +968,20 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
                                             "pointers are forbidden inside packed structs in Zig 0.17");
                 }
 
-                offset = align_up_u32(offset, ftype->align_bytes);
-                if (ftype->align_bytes > max_align) {
-                    max_align = ftype->align_bytes;
+                {
+                    uint32_t_c89 falign = ftype->align_bytes;
+                    if (decl_field->align_expr != NULL) {
+                        int32_t_c89 aval = 0;
+                        if (evaluate_constant_int(analyzer, decl_field->align_expr, &aval) && aval > 0) {
+                            if ((uint32_t_c89)aval > falign) {
+                                falign = (uint32_t_c89)aval;
+                            }
+                        }
+                    }
+                    offset = align_up_u32(offset, falign);
+                    if (falign > max_align) {
+                        max_align = falign;
+                    }
                 }
 
                 sfield = (SemanticStructField *)memory_arena_allocate_zeroed(analyzer->arena,
@@ -1073,6 +1107,13 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
             }
             break;
         }
+        case TYPE_EXPR_OPAQUE: {
+            result = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
+            result->kind = SEM_TYPE_OPAQUE;
+            result->size_bytes = 0U;
+            result->align_bytes = 1U;
+            break;
+        }
         case TYPE_EXPR_OPTIONAL: {
             SemanticType *child = resolve_type_expression(analyzer, type_expr->data.optional_type.child_type);
             result = make_optional_type(analyzer->arena, child);
@@ -1174,15 +1215,63 @@ static SemanticStructField *find_struct_field(SemanticType *struct_type, StringS
 static SemanticMethodEntry *find_struct_method(SemanticType *struct_type, StringSlice name) {
     SemanticMethodEntry *method;
 
-    if (struct_type == NULL || struct_type->kind != SEM_TYPE_STRUCT) {
+    if (struct_type == NULL) {
         return NULL;
     }
-    for (method = struct_type->data.struct_type.first_method; method != NULL; method = method->next) {
-        if (string_slice_equals(method->name, name)) {
-            return method;
+    if (struct_type->kind == SEM_TYPE_STRUCT) {
+        for (method = struct_type->data.struct_type.first_method; method != NULL; method = method->next) {
+            if (string_slice_equals(method->name, name)) {
+                return method;
+            }
+        }
+    } else if (struct_type->kind == SEM_TYPE_OPAQUE) {
+        for (method = struct_type->data.opaque_type.first_method; method != NULL; method = method->next) {
+            if (string_slice_equals(method->name, name)) {
+                return method;
+            }
         }
     }
     return NULL;
+}
+
+static int32_t_c89 typeinfo_tag_id(const SemanticType *type) {
+    if (type == NULL) return 0;
+    switch (type->kind) {
+        case SEM_TYPE_VOID:         return 1;
+        case SEM_TYPE_BOOL:         return 2;
+        case SEM_TYPE_INTEGER:
+        case SEM_TYPE_COMPTIME_INT: return 3;
+        case SEM_TYPE_FLOAT:
+        case SEM_TYPE_COMPTIME_FLOAT: return 4;
+        case SEM_TYPE_POINTER:
+        case SEM_TYPE_SLICE:        return 5;
+        case SEM_TYPE_ARRAY:        return 6;
+        case SEM_TYPE_STRUCT:       return 7;
+        case SEM_TYPE_UNION:        return 8;
+        case SEM_TYPE_ENUM:         return 9;
+        case SEM_TYPE_OPTIONAL:     return 10;
+        case SEM_TYPE_ERROR_UNION:  return 11;
+        case SEM_TYPE_OPAQUE:       return 12;
+        case SEM_TYPE_FUNCTION:     return 13;
+        default:                    return 0;
+    }
+}
+
+static int32_t_c89 lookup_typeinfo_tag_name(StringSlice name) {
+    if (string_slice_equals_cstr(name, "void")) return 1;
+    if (string_slice_equals_cstr(name, "bool")) return 2;
+    if (string_slice_equals_cstr(name, "int")) return 3;
+    if (string_slice_equals_cstr(name, "float")) return 4;
+    if (string_slice_equals_cstr(name, "pointer")) return 5;
+    if (string_slice_equals_cstr(name, "array")) return 6;
+    if (string_slice_equals_cstr(name, "struct")) return 7;
+    if (string_slice_equals_cstr(name, "union")) return 8;
+    if (string_slice_equals_cstr(name, "enum")) return 9;
+    if (string_slice_equals_cstr(name, "optional")) return 10;
+    if (string_slice_equals_cstr(name, "error_union")) return 11;
+    if (string_slice_equals_cstr(name, "opaque")) return 12;
+    if (string_slice_equals_cstr(name, "fn")) return 13;
+    return -1;
 }
 
 static SemanticEnumVariant *find_enum_variant(SemanticType *enum_type, StringSlice name) {
@@ -1521,6 +1610,38 @@ static SemanticType *analyze_builtin_call(SemanticAnalyzer *analyzer,
     ExpressionListItem *arg1 = expr->data.builtin_call.first_arg;
     ExpressionListItem *arg2 = (arg1 != NULL) ? arg1->next : NULL;
 
+    if (string_slice_equals_cstr(name, "@field")) {
+        if (arg1 != NULL && arg2 != NULL && arg2->expression->kind == EXPR_STRING_LITERAL) {
+            Expression *base_e = arg1->expression;
+            StringSlice fname;
+            fname.data = arg2->expression->data.string_literal.bytes;
+            fname.length = arg2->expression->data.string_literal.length;
+            expr->kind = EXPR_FIELD_ACCESS;
+            expr->data.field_access.base = base_e;
+            expr->data.field_access.field_name = fname;
+            expr->data.field_access.resolved_offset = 0;
+            expr->data.field_access.resolved_method = NULL;
+            expr->data.field_access.resolved_module_symbol = NULL;
+            return analyze_expression(analyzer, expr, expected_type);
+        }
+        diagnostic_report_error(analyzer->diagnostics, expr->location,
+                                "@field requires (container, \"field_name\")");
+        return analyzer->type_i32;
+    }
+
+    if (string_slice_equals_cstr(name, "@typeInfo")) {
+        SemanticType *subject = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
+        SemanticType *ti = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
+        ti->kind = SEM_TYPE_TYPEINFO;
+        ti->size_bytes = 4U;
+        ti->align_bytes = 4U;
+        ti->data.typeinfo_type.inspected_type = subject;
+        expr->data.builtin_call.typeinfo_subject = subject;
+        expr->data.builtin_call.has_const_int_result = BOOL_TRUE;
+        expr->data.builtin_call.const_int_result = typeinfo_tag_id(subject);
+        return ti;
+    }
+
     if (string_slice_equals_cstr(name, "@compileError")) {
         const char *msg = "compile error";
         if (arg1 != NULL && arg1->expression->kind == EXPR_STRING_LITERAL) {
@@ -1823,6 +1944,17 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                                                        expr->data.enum_literal.name);
                     result = analyzer->type_i32;
                 }
+            } else if (inner_expected != NULL && inner_expected->kind == SEM_TYPE_TYPEINFO) {
+                int32_t_c89 tid = lookup_typeinfo_tag_name(expr->data.enum_literal.name);
+                if (tid >= 0) {
+                    expr->data.enum_literal.resolved_value = tid;
+                    result = inner_expected;
+                } else {
+                    diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
+                                                       "unknown @typeInfo tag",
+                                                       expr->data.enum_literal.name);
+                    result = inner_expected;
+                }
             } else {
                 diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
                                                    "enum literal requires known enum or tagged union type",
@@ -1974,7 +2106,8 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                             result = fn_type->data.function.return_type;
                             break;
                         }
-                    } else if (bsym != NULL && bsym->kind == SYMBOL_TYPE && bsym->type->kind == SEM_TYPE_STRUCT) {
+                    } else if (bsym != NULL && bsym->kind == SYMBOL_TYPE &&
+                               (bsym->type->kind == SEM_TYPE_STRUCT || bsym->type->kind == SEM_TYPE_OPAQUE)) {
                         base_type = bsym->type;
                         is_type_receiver = BOOL_TRUE;
                         fa->data.field_access.base->data.identifier.resolved_symbol = bsym;
@@ -1988,10 +2121,12 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 if (fn_type == NULL) {
                     SemanticType *struct_type = base_type;
                     if (struct_type != NULL && struct_type->kind == SEM_TYPE_POINTER &&
-                        struct_type->data.pointer.element_type->kind == SEM_TYPE_STRUCT) {
+                        (struct_type->data.pointer.element_type->kind == SEM_TYPE_STRUCT ||
+                         struct_type->data.pointer.element_type->kind == SEM_TYPE_OPAQUE)) {
                         struct_type = struct_type->data.pointer.element_type;
                     }
-                    if (struct_type != NULL && struct_type->kind == SEM_TYPE_STRUCT) {
+                    if (struct_type != NULL &&
+                        (struct_type->kind == SEM_TYPE_STRUCT || struct_type->kind == SEM_TYPE_OPAQUE)) {
                         SemanticMethodEntry *mentry = find_struct_method(struct_type, fa->data.field_access.field_name);
                         if (mentry != NULL) {
                             fn_type = mentry->function_symbol->type;
@@ -2257,6 +2392,51 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 base_type = base_type->data.pointer.element_type;
             }
 
+            if (base_type->kind == SEM_TYPE_TYPEINFO) {
+                SemanticType *inspected = base_type->data.typeinfo_type.inspected_type;
+                StringSlice fn = expr->data.field_access.field_name;
+                if (string_slice_equals_cstr(fn, "int") ||
+                    string_slice_equals_cstr(fn, "float") ||
+                    string_slice_equals_cstr(fn, "array") ||
+                    string_slice_equals_cstr(fn, "struct") ||
+                    string_slice_equals_cstr(fn, "enum") ||
+                    string_slice_equals_cstr(fn, "fields")) {
+                    result = base_type;
+                    break;
+                }
+                if (string_slice_equals_cstr(fn, "bits")) {
+                    uint32_t_c89 bits = 0U;
+                    if (inspected->kind == SEM_TYPE_INTEGER) bits = inspected->data.integer.bit_width;
+                    else if (inspected->kind == SEM_TYPE_FLOAT) bits = inspected->data.float_type.bit_width;
+                    expr->kind = EXPR_INTEGER_LITERAL;
+                    expr->data.integer_literal.value_hi = 0U;
+                    expr->data.integer_literal.value_lo = bits;
+                    result = analyzer->type_u32;
+                    break;
+                }
+                if (string_slice_equals_cstr(fn, "len")) {
+                    uint32_t_c89 len = 0U;
+                    if (inspected->kind == SEM_TYPE_ARRAY) len = inspected->data.array.length;
+                    else if (inspected->kind == SEM_TYPE_STRUCT) len = inspected->data.struct_type.field_count;
+                    else if (inspected->kind == SEM_TYPE_UNION) len = inspected->data.union_type.field_count;
+                    else if (inspected->kind == SEM_TYPE_ENUM) len = inspected->data.enum_type.variant_count;
+                    expr->kind = EXPR_INTEGER_LITERAL;
+                    expr->data.integer_literal.value_hi = 0U;
+                    expr->data.integer_literal.value_lo = len;
+                    result = analyzer->type_u32;
+                    break;
+                }
+                if (string_slice_equals_cstr(fn, "signedness")) {
+                    uint32_t_c89 s = (inspected->kind == SEM_TYPE_INTEGER &&
+                                      inspected->data.integer.is_signed) ? 1U : 0U;
+                    expr->kind = EXPR_INTEGER_LITERAL;
+                    expr->data.integer_literal.value_hi = 0U;
+                    expr->data.integer_literal.value_lo = s;
+                    result = analyzer->type_u32;
+                    break;
+                }
+            }
+
             if (base_type->kind == SEM_TYPE_STRUCT || base_type->kind == SEM_TYPE_UNION) {
                 SemanticStructField *field = find_struct_field(base_type, expr->data.field_access.field_name);
                 if (field != NULL) {
@@ -2371,6 +2551,22 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
 
             analyzer->current_label = lentry.parent;
             result = lentry.result_type;
+            break;
+        }
+
+        case EXPR_INLINE_ASM: {
+            AsmOperand *op;
+            result = analyzer->type_void;
+            for (op = expr->data.inline_asm.first_input; op != NULL; op = op->next) {
+                (void)analyze_expression(analyzer, op->operand_expr, NULL);
+            }
+            for (op = expr->data.inline_asm.first_output; op != NULL; op = op->next) {
+                if (op->is_return_type) {
+                    result = resolve_type_expression(analyzer, op->return_type_expr);
+                } else if (op->operand_expr != NULL) {
+                    (void)analyze_expression(analyzer, op->operand_expr, NULL);
+                }
+            }
             break;
         }
 
@@ -2532,7 +2728,16 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
                                 BOOL_FALSE,
                                 LINKAGE_INTERNAL,
                                 stmt->location);
-            sym->stack_offset = allocate_local_storage(analyzer, declared_type);
+            {
+                uint32_t_c89 explicit_align = 0U;
+                if (stmt->data.var_decl.align_expr != NULL) {
+                    int32_t_c89 aval = 0;
+                    if (evaluate_constant_int(analyzer, stmt->data.var_decl.align_expr, &aval) && aval > 0) {
+                        explicit_align = (uint32_t_c89)aval;
+                    }
+                }
+                sym->stack_offset = allocate_local_storage_aligned(analyzer, declared_type, explicit_align);
+            }
             if (stmt->data.var_decl.is_const) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, stmt->data.var_decl.initializer, &cval)) {
@@ -3006,13 +3211,49 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
         }
     }
 
-    /* Pass 1c: Register struct methods */
+    /* Pass 1c: Register struct and opaque methods */
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
         if (decl->kind == DECL_TYPE_ALIAS &&
             decl->data.type_alias.aliased_type->kind == TYPE_EXPR_STRUCT) {
             register_struct_methods(analyzer, decl->name,
                                     decl->data.type_alias.aliased_type,
                                     decl->resolved_symbol->type);
+        } else if (decl->kind == DECL_TYPE_ALIAS &&
+                   decl->data.type_alias.aliased_type->kind == TYPE_EXPR_OPAQUE) {
+            TypeExpression *ote = decl->data.type_alias.aliased_type;
+            SemanticType *otype = decl->resolved_symbol->type;
+            Declaration *member;
+            SemanticMethodEntry *mtail = NULL;
+            SemanticType *saved_container = analyzer->current_container_type;
+            analyzer->current_container_type = otype;
+            otype->data.opaque_type.opaque_name = decl->name;
+            for (member = ote->data.opaque_type.first_decl; member != NULL; ) {
+                Declaration *next_m = member->next;
+                if (member->kind == DECL_FUNCTION) {
+                    SemanticType *fn_type = build_function_signature_type(analyzer, member);
+                    SymbolEntry *sym = (SymbolEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SymbolEntry));
+                    SemanticMethodEntry *mentry = (SemanticMethodEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticMethodEntry));
+                    member->emitted_name = mangle_two_names(analyzer->arena, decl->name, member->name);
+                    sym->kind = SYMBOL_FUNCTION;
+                    sym->name = member->name;
+                    sym->emitted_name = member->emitted_name;
+                    sym->type = fn_type;
+                    sym->is_const = BOOL_TRUE;
+                    sym->is_public = member->is_public;
+                    sym->linkage = member->linkage;
+                    sym->location = member->location;
+                    member->resolved_symbol = sym;
+                    mentry->name = member->name;
+                    mentry->function_symbol = sym;
+                    mentry->function_decl = member;
+                    if (mtail == NULL) otype->data.opaque_type.first_method = mentry;
+                    else mtail->next = mentry;
+                    mtail = mentry;
+                    queue_extra_declaration(analyzer, member);
+                }
+                member = next_m;
+            }
+            analyzer->current_container_type = saved_container;
         }
     }
 

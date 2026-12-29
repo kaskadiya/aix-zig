@@ -295,12 +295,17 @@ static TypeExpression *parse_struct_type(Parser *parser,
             field = (StructFieldDecl *)memory_arena_allocate_zeroed(parser->arena, sizeof(StructFieldDecl));
             field->location = name_tok.location;
 
-            /* Named field (name: Type) vs tuple field (Type) */
+            /* Named field (name: Type [align(N)]) vs tuple field (Type) */
             if (check_token(parser, TOKEN_IDENTIFIER) && peek_next_token(parser).kind == TOKEN_COLON) {
                 advance_token(parser);
                 advance_token(parser);
                 field->name = name_tok.lexeme;
                 field->type_expr = parse_type_expression(parser);
+                if (match_token(parser, TOKEN_KEYWORD_ALIGN)) {
+                    expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'align'");
+                    field->align_expr = parse_expression(parser);
+                    expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after alignment");
+                }
             } else {
                 char idx_buf[16];
                 sprintf(idx_buf, "%lu", (unsigned long)type_expr->data.struct_type.field_count);
@@ -509,6 +514,48 @@ static TypeExpression *parse_function_type(Parser *parser, SourceLocation loc) {
     return type_expr;
 }
 
+static TypeExpression *parse_opaque_type(Parser *parser, SourceLocation loc) {
+    TypeExpression *type_expr;
+    Declaration *decl_tail = NULL;
+
+    type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+    type_expr->kind = TYPE_EXPR_OPAQUE;
+    type_expr->location = loc;
+
+    expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after 'opaque'");
+    while (!check_token(parser, TOKEN_RIGHT_BRACE) && !check_token(parser, TOKEN_END_OF_FILE)) {
+        Declaration *member_decl = parse_top_level_declaration(parser);
+        if (member_decl != NULL) {
+            if (decl_tail == NULL) type_expr->data.opaque_type.first_decl = member_decl;
+            else decl_tail->next = member_decl;
+            decl_tail = member_decl;
+        }
+    }
+    expect_token(parser, TOKEN_RIGHT_BRACE, "expected '}' to close opaque definition");
+    return type_expr;
+}
+
+static void parse_pointer_qualifiers(Parser *parser,
+                                     bool_c89 *out_const,
+                                     bool_c89 *out_volatile,
+                                     Expression **out_align) {
+    for (;;) {
+        if (match_token(parser, TOKEN_KEYWORD_CONST)) {
+            *out_const = BOOL_TRUE;
+        } else if (match_token(parser, TOKEN_KEYWORD_VOLATILE)) {
+            *out_volatile = BOOL_TRUE;
+        } else if (match_token(parser, TOKEN_KEYWORD_ALLOWZERO)) {
+            /* accepted */
+        } else if (match_token(parser, TOKEN_KEYWORD_ALIGN)) {
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'align'");
+            *out_align = parse_expression(parser);
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after alignment");
+        } else {
+            break;
+        }
+    }
+}
+
 static TypeExpression *parse_primary_type_expression(Parser *parser) {
     SourceLocation loc = parser->current.location;
     TypeExpression *type_expr;
@@ -535,9 +582,10 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
         type_expr->kind = TYPE_EXPR_POINTER;
         type_expr->location = loc;
         type_expr->data.pointer.pointer_kind = POINTER_SINGLE;
-        if (match_token(parser, TOKEN_KEYWORD_CONST)) {
-            type_expr->data.pointer.is_const = BOOL_TRUE;
-        }
+        parse_pointer_qualifiers(parser,
+                                 &type_expr->data.pointer.is_const,
+                                 &type_expr->data.pointer.is_volatile,
+                                 &type_expr->data.pointer.align_expr);
         type_expr->data.pointer.element_type = parse_type_expression(parser);
         return type_expr;
     }
@@ -602,9 +650,10 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
             type_expr->location = loc;
             type_expr->data.pointer.pointer_kind = pkind;
             type_expr->data.pointer.has_zero_sentinel = has_zero_sentinel;
-            if (match_token(parser, TOKEN_KEYWORD_CONST)) {
-                type_expr->data.pointer.is_const = BOOL_TRUE;
-            }
+            parse_pointer_qualifiers(parser,
+                                     &type_expr->data.pointer.is_const,
+                                     &type_expr->data.pointer.is_volatile,
+                                     &type_expr->data.pointer.align_expr);
             type_expr->data.pointer.element_type = parse_type_expression(parser);
             return type_expr;
         }
@@ -658,6 +707,10 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
 
     if (match_token(parser, TOKEN_KEYWORD_ENUM)) {
         return parse_enum_type(parser, loc);
+    }
+
+    if (match_token(parser, TOKEN_KEYWORD_OPAQUE)) {
+        return parse_opaque_type(parser, loc);
     }
 
     if (match_token(parser, TOKEN_KEYWORD_ERROR)) {
@@ -865,7 +918,125 @@ static bool_c89 builtin_takes_first_type_arg(StringSlice name) {
            string_slice_equals_cstr(name, "@alignOf") ||
            string_slice_equals_cstr(name, "@fromBackingInt") ||
            string_slice_equals_cstr(name, "@hasDecl") ||
-           string_slice_equals_cstr(name, "@hasField");
+           string_slice_equals_cstr(name, "@hasField") ||
+           string_slice_equals_cstr(name, "@typeInfo");
+}
+
+static Expression *parse_inline_asm_expression(Parser *parser, SourceLocation loc) {
+    Expression *expr;
+    Expression *tmpl_expr;
+    AsmOperand *out_tail = NULL;
+    AsmOperand *in_tail = NULL;
+
+    expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+    expr->kind = EXPR_INLINE_ASM;
+    expr->location = loc;
+
+    if (match_token(parser, TOKEN_KEYWORD_VOLATILE)) {
+        expr->data.inline_asm.is_volatile = BOOL_TRUE;
+    }
+
+    expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'asm'");
+    tmpl_expr = parse_expression(parser);
+    if (tmpl_expr->kind == EXPR_STRING_LITERAL) {
+        expr->data.inline_asm.template_bytes = tmpl_expr->data.string_literal.bytes;
+        expr->data.inline_asm.template_length = tmpl_expr->data.string_literal.length;
+    } else {
+        diagnostic_report_error(parser->diagnostics, tmpl_expr->location,
+                                "asm template must be a string literal");
+    }
+
+    /* Optional output operands: : [name] "=r" (-> Type | expr), ... */
+    if (match_token(parser, TOKEN_COLON)) {
+        while (check_token(parser, TOKEN_LEFT_BRACKET)) {
+            AsmOperand *op;
+            Token name_tok;
+            const char *cbytes = "";
+            size_t clen = 0U;
+
+            advance_token(parser); /* '[' */
+            name_tok = parser->current;
+            expect_token(parser, TOKEN_IDENTIFIER, "expected asm output symbolic name");
+            expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ']' after asm symbolic name");
+
+            if (check_token(parser, TOKEN_STRING_LITERAL)) {
+                decode_string_literal(parser, parser->current, &cbytes, &clen);
+                advance_token(parser);
+            }
+
+            op = (AsmOperand *)memory_arena_allocate_zeroed(parser->arena, sizeof(AsmOperand));
+            op->symbolic_name = name_tok.lexeme;
+            op->constraint.data = cbytes;
+            op->constraint.length = clen;
+
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' for asm output binding");
+            if (match_token(parser, TOKEN_ARROW)) {
+                op->is_return_type = BOOL_TRUE;
+                op->return_type_expr = parse_type_expression(parser);
+            } else {
+                op->operand_expr = parse_expression(parser);
+            }
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after asm output binding");
+
+            if (out_tail == NULL) expr->data.inline_asm.first_output = op;
+            else out_tail->next = op;
+            out_tail = op;
+
+            if (!match_token(parser, TOKEN_COMMA)) {
+                break;
+            }
+        }
+
+        /* Optional input operands: : [name] "r" (expr), ... */
+        if (match_token(parser, TOKEN_COLON)) {
+            while (check_token(parser, TOKEN_LEFT_BRACKET)) {
+                AsmOperand *op;
+                Token name_tok;
+                const char *cbytes = "";
+                size_t clen = 0U;
+
+                advance_token(parser); /* '[' */
+                name_tok = parser->current;
+                expect_token(parser, TOKEN_IDENTIFIER, "expected asm input symbolic name");
+                expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ']' after asm symbolic name");
+
+                if (check_token(parser, TOKEN_STRING_LITERAL)) {
+                    decode_string_literal(parser, parser->current, &cbytes, &clen);
+                    advance_token(parser);
+                }
+
+                op = (AsmOperand *)memory_arena_allocate_zeroed(parser->arena, sizeof(AsmOperand));
+                op->symbolic_name = name_tok.lexeme;
+                op->constraint.data = cbytes;
+                op->constraint.length = clen;
+
+                expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' for asm input expression");
+                op->operand_expr = parse_expression(parser);
+                expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after asm input expression");
+
+                if (in_tail == NULL) expr->data.inline_asm.first_input = op;
+                else in_tail->next = op;
+                in_tail = op;
+
+                if (!match_token(parser, TOKEN_COMMA)) {
+                    break;
+                }
+            }
+
+            /* Optional clobbers: : .{ .memory = true } or : "memory" */
+            if (match_token(parser, TOKEN_COLON)) {
+                while (!check_token(parser, TOKEN_RIGHT_PAREN) && !check_token(parser, TOKEN_END_OF_FILE)) {
+                    (void)parse_expression(parser);
+                    if (!match_token(parser, TOKEN_COMMA)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' to close asm expression");
+    return expr;
 }
 
 static Expression *parse_switch_expression(Parser *parser, SourceLocation loc) {
@@ -1032,6 +1203,11 @@ static Expression *parse_primary_expression(Parser *parser) {
         expr->location = tok.location;
         expr->data.type_literal.type_expr = parse_type_expression(parser);
         return expr;
+    }
+
+    if (check_token(parser, TOKEN_KEYWORD_ASM)) {
+        advance_token(parser);
+        return parse_inline_asm_expression(parser, tok.location);
     }
 
     if (check_token(parser, TOKEN_KEYWORD_UNREACHABLE)) {
@@ -1763,6 +1939,11 @@ static Statement *parse_statement(Parser *parser) {
         if (match_token(parser, TOKEN_COLON)) {
             stmt->data.var_decl.type_expr = parse_type_expression(parser);
         }
+        if (match_token(parser, TOKEN_KEYWORD_ALIGN)) {
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'align'");
+            stmt->data.var_decl.align_expr = parse_expression(parser);
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after alignment");
+        }
         expect_token(parser, TOKEN_EQUAL, "expected '=' in variable declaration");
         stmt->data.var_decl.initializer = parse_expression(parser);
         expect_token(parser, TOKEN_SEMICOLON, "expected ';' after variable declaration");
@@ -1963,6 +2144,7 @@ static bool_c89 is_type_definition_start(const Parser *parser) {
     return check_token(parser, TOKEN_KEYWORD_STRUCT) ||
            check_token(parser, TOKEN_KEYWORD_UNION) ||
            check_token(parser, TOKEN_KEYWORD_ENUM) ||
+           check_token(parser, TOKEN_KEYWORD_OPAQUE) ||
            check_token(parser, TOKEN_KEYWORD_ERROR) ||
            (check_token(parser, TOKEN_KEYWORD_EXTERN) &&
             (peek_next_token((Parser *)parser).kind == TOKEN_KEYWORD_STRUCT ||
@@ -2058,6 +2240,11 @@ static Declaration *parse_top_level_declaration(Parser *parser) {
 
         if (match_token(parser, TOKEN_COLON)) {
             decl->data.variable.type_expr = parse_type_expression(parser);
+        }
+        if (match_token(parser, TOKEN_KEYWORD_ALIGN)) {
+            expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'align'");
+            decl->data.variable.align_expr = parse_expression(parser);
+            expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after alignment");
         }
         if (match_token(parser, TOKEN_EQUAL)) {
             decl->data.variable.initializer = parse_expression(parser);

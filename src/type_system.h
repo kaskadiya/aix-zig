@@ -18,6 +18,8 @@ typedef enum SemanticTypeKind {
     SEM_TYPE_STRUCT,
     SEM_TYPE_UNION,
     SEM_TYPE_ENUM,
+    SEM_TYPE_OPAQUE,
+    SEM_TYPE_TYPEINFO,
     SEM_TYPE_OPTIONAL,
     SEM_TYPE_ERROR_SET,
     SEM_TYPE_ERROR_UNION,
@@ -68,7 +70,9 @@ struct SemanticType {
         struct {
             PointerKind pointer_kind;
             bool_c89 is_const;
+            bool_c89 is_volatile;
             bool_c89 has_zero_sentinel;
+            uint32_t_c89 pointee_align;
             SemanticType *element_type;
         } pointer;
         struct {
@@ -103,6 +107,13 @@ struct SemanticType {
             SemanticEnumVariant *first_variant;
             uint32_t_c89 variant_count;
         } enum_type;
+        struct {
+            StringSlice opaque_name;
+            SemanticMethodEntry *first_method;
+        } opaque_type;
+        struct {
+            SemanticType *inspected_type;
+        } typeinfo_type;
         struct {
             SemanticType *child_type;
             bool_c89 is_null_pointer_opt;
