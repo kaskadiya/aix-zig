@@ -343,6 +343,7 @@ void semantic_analyzer_initialize(SemanticAnalyzer *analyzer,
     analyzer->type_u32 = make_integer_type(arena, 32U, BOOL_FALSE);
     analyzer->type_i64 = make_integer_type(arena, 64U, BOOL_TRUE);
     analyzer->type_u64 = make_integer_type(arena, 64U, BOOL_FALSE);
+    analyzer->type_f16 = make_float_type(arena, 16U);
     analyzer->type_f32 = make_float_type(arena, 32U);
     analyzer->type_f64 = make_float_type(arena, 64U);
 
@@ -1179,6 +1180,7 @@ static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice
     if (string_slice_equals_cstr(name, "c_ulong")) return analyzer->type_u32;
     if (string_slice_equals_cstr(name, "i64")) return analyzer->type_i64;
     if (string_slice_equals_cstr(name, "u64")) return analyzer->type_u64;
+    if (string_slice_equals_cstr(name, "f16")) return analyzer->type_f16;
     if (string_slice_equals_cstr(name, "f32")) return analyzer->type_f32;
     if (string_slice_equals_cstr(name, "f64")) return analyzer->type_f64;
     if (string_slice_equals_cstr(name, "comptime_int")) return analyzer->type_comptime_int;

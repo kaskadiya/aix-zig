@@ -48,7 +48,7 @@ Common options:
 
 ## Verification
 
-Run the 51-test suite natively on AIX 4.3:
+Run the 53-test suite natively on AIX 4.3:
 
 ```sh
 sh scripts/verify_compiler.sh
@@ -58,8 +58,8 @@ sh scripts/verify_compiler.sh
 
 ### Compiler and Language (Zig 0.17.1)
 
-- **Types**: `void`, `noreturn`, `bool`, arbitrary bit-width integers (`u1`..`u64`, `i1`..`i64`, `usize`, `isize`, `c_int`, `c_char`, `c_short`, `c_long`), `i128`/`u128`, IEEE-754 `f32`/`f64`, single/many/C/volatile/aligned pointers (`*T`, `[*]T`, `[*:0]T`, `align(N)`, `volatile`), slices (`[]T`, `[:0]T`), fixed arrays (`[N]T`), tuples, `struct` (`extern`, `packed`, methods, `const Self = @This()`), `enum`, bare/`extern`/tagged `union(enum)`, `opaque`, optionals (`?T`, including 3-word `?[]T`/`?i64`/`?u64`), error sets and error unions (`!T`, including 3-word `![]T`/`!i64`/`!u64`), function pointers, and `@Vector(N, T)`.
-- **Control flow**: `if`/`else`, `while` (with continue expressions and optional captures), `for` (ranges, arrays, slices, index and pointer captures), `switch` (expression and statement, multi-case, `a...b` ranges, tagged union payload captures, `else`), labeled blocks and loops (`blk: { break :blk v; }`), `defer`, `errdefer`, `try`, `catch`, `orelse`, `.?`, and `unreachable`.
+- **Types**: `void`, `noreturn`, `bool`, arbitrary bit-width integers (`u1`..`u64`, `i1`..`i64`, `usize`, `isize`, `c_int`, `c_char`, `c_short`, `c_long`), `i128`/`u128` (including `+`, `-`, `*`, `/`, `%`, bitwise ops, and casts), IEEE-754 `f16`/`f32`/`f64`, single/many/C/volatile/aligned pointers (`*T`, `[*]T`, `[*:0]T`, `align(N)`, `volatile`), slices (`[]T`, `[:0]T`), fixed arrays (`[N]T`), tuples, `struct` (`extern`, `packed`, methods, `const Self = @This()`, multi-word by-value parameters and `sret` returns), `enum`, bare/`extern`/tagged `union(enum)`, `opaque`, optionals (`?T`, including 3-word `?[]T`/`?i64`/`?u64`), error sets and error unions (`!T`, including 3-word `![]T`/`!i64`/`!u64`, and module-qualified error-set merges `mod.ErrA || mod.ErrB`), function pointers, and `@Vector(N, T)`.
+- **Control flow**: `if`/`else` (including optional and error-union capture `if` statements and expressions), `while` (with continue expressions and optional captures), `for` (ranges, arrays, slices, index and pointer captures), `switch` (expression and statement, multi-case, `a...b` ranges, tagged union payload captures, `else`), labeled blocks and loops (`blk: { break :blk v; }`), `defer`, `errdefer`, `try`, `catch`, `orelse`, `.?`, and `unreachable`.
 - **Arithmetic and operators**: Standard arithmetic, wrapping (`+%`, `-%`, `*%`, `<<%`), saturating (`+|`, `-|`, `*|`, `<<|`), bitwise and shift operators, multiline string literals (`\\...`), compile-time `++` string concatenation, and `@"..."` escaped identifiers.
 - **Comptime and generics**: Generic functions and generic type constructors (`comptime T: type`, `anytype`), cached monomorphization, `comptime` blocks and `comptime var`, bounded `comptime` AST interpreter, `inline for`, `inline while`, and compile-time `if` branch pruning.
 - **Builtins**: `@import` (multi-file relative paths and `@import("std")`), `@embedFile`, `@This`, `@TypeOf`, `@typeInfo`, `@Type`, `@typeName`, `@field`, `@hasDecl` (`pub`-only per 0.17), `@hasField`, `@sizeOf`, `@alignOf`, `@bitSizeOf`, `@offsetOf`, `@compileError`, `@splat`, `@reduce`, `@Vector`, `@as`, `@intCast`, `@truncate`, `@bitCast`, `@ptrCast`, `@alignCast`, `@intFromPtr`, `@ptrFromInt`, `@floatFromInt`, `@intFromFloat`, `@backingInt`, `@fromBackingInt`, `@divTrunc`, `@divFloor`, `@divCeil`, `@divExact`, `@mod`, `@rem`, `@shlExact`, `@shrExact`, `@clz`, `@ctz`, `@popCount`, `@byteSwap`, `@abs`, `@min`, `@max`.
@@ -92,8 +92,7 @@ All modules are written in Zig 0.17.1 and re-exported from `lib/std.zig`:
 
 - `build.zig` build system and package manager.
 - Global graph-coloring register allocator and SSA mid-end IR (optimization is currently a multi-pass PowerPC 604 peephole optimizer plus safety-check stripping in `ReleaseFast`/`ReleaseSmall`).
-- Software floating-point types (`f16`, `f80`, `f128`).
-- 128-bit integer multiplication and division (`i128`/`u128` currently support addition, subtraction, bitwise operations, and casts).
+- Extended-precision software floating-point types (`f80`, `f128`; `f16`, `f32`, and `f64` are supported).
 - `async`/`await`/`anyframe` coroutines.
 - Arbitrary comptime evaluation of pointers, slices, or complex aggregates.
 - C header translation (`@cImport` was removed in Zig 0.17; declare C symbols with `extern "c"`).
@@ -101,9 +100,4 @@ All modules are written in Zig 0.17.1 and re-exported from `lib/std.zig`:
 
 ## Known Issues
 
-- **Struct parameters larger than 4 bytes**: Passing a struct larger than 4 bytes by value as a function argument only copies the first 4-byte word. Pass larger structs by pointer (`*const T` or `*T`). Returning structs by value works via hidden `sret` pointer.
-- **Capture `if` expressions**: `if (opt) |v| ... else ...` and `if (err_union) |v| ... else |_| ...` are supported as statements, not as inline expressions. Use `orelse` or `catch` in expressions.
-- **Module-qualified error-set merges**: `const E = A || B;` requires the left operand to be an unqualified identifier or `error{...}`, not a module-qualified name such as `posix.PosixError || heap.AllocError`.
-- **Large stack frames**: Functions whose combined locals and temporaries exceed 32 KiB can exceed PowerPC 16-bit signed displacement limits.
-- **Incremental build header tracking**: `scripts/build_compiler.sh --incremental` checks `.c` timestamps against `.o` files but does not check `.h` timestamps. Run a full build after modifying header files.
 - **QEMU AIX 4.3 boot timing**: Under `qemu-system-ppc-aix -snapshot`, AIX 4.3 occasionally hits a console `getty` respawn stall during boot. Re-booting the snapshot resolves it without modifying the disk image.

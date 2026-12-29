@@ -114,6 +114,7 @@ run_exit_test "int128_arithmetic" "tests/test_int128.zig" 42
 run_exit_test "simd_vectors_and_reduce" "tests/test_vectors.zig" 58
 run_exit_test "bit_and_math_builtins" "tests/test_bit_and_math_builtins.zig" 85
 run_exit_test "known_issues_fixes" "tests/test_known_issues_fixes.zig" 98
+run_exit_test "f16_half_precision_floats" "tests/test_f16_floats.zig" 44
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_unit_test "std_fmt_heap_posix_tests" "tests/test_std_fmt_heap_posix.zig"
 run_unit_test "std_mem_arraylist_fs_tests" "tests/test_std_mem_arraylist_fs.zig"

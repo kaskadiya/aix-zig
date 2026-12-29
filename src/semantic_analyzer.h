@@ -78,6 +78,7 @@ typedef struct SemanticAnalyzer {
     SemanticType *type_u32;
     SemanticType *type_i64;
     SemanticType *type_u64;
+    SemanticType *type_f16;
     SemanticType *type_f32;
     SemanticType *type_f64;
     SemanticType *type_comptime_int;
