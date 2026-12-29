@@ -808,6 +808,42 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
                 outer->data.qualified.type_name = next_tok.lexeme;
                 type_expr = outer;
             }
+            /* Qualified generic type instantiation: mod.submod.ArrayList(i32) */
+            if (match_token(parser, TOKEN_LEFT_PAREN)) {
+                TypeExpression *call_te;
+                TypeExpression *mod_te;
+                ExpressionListItem *tail = NULL;
+                if (type_expr->data.qualified.base_module != NULL) {
+                    mod_te = type_expr->data.qualified.base_module;
+                } else {
+                    mod_te = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+                    mod_te->kind = TYPE_EXPR_NAMED;
+                    mod_te->location = tok.location;
+                    mod_te->data.named.name = type_expr->data.qualified.module_name;
+                }
+                call_te = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+                call_te->kind = TYPE_EXPR_CALL;
+                call_te->location = tok.location;
+                call_te->data.type_call.callee_module = mod_te;
+                call_te->data.type_call.callee_name = type_expr->data.qualified.type_name;
+                while (!check_token(parser, TOKEN_RIGHT_PAREN) && !check_token(parser, TOKEN_END_OF_FILE)) {
+                    ExpressionListItem *item;
+                    item = (ExpressionListItem *)memory_arena_allocate_zeroed(parser->arena, sizeof(ExpressionListItem));
+                    item->expression = parse_expression(parser);
+                    if (tail == NULL) {
+                        call_te->data.type_call.first_arg = item;
+                    } else {
+                        tail->next = item;
+                    }
+                    tail = item;
+                    call_te->data.type_call.arg_count += 1U;
+                    if (!match_token(parser, TOKEN_COMMA)) {
+                        break;
+                    }
+                }
+                expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after generic type arguments");
+                return call_te;
+            }
             return type_expr;
         }
 

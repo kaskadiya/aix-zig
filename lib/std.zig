@@ -3,6 +3,9 @@
 pub const posix = @import("std/posix.zig");
 pub const fmt = @import("std/fmt.zig");
 pub const heap = @import("std/heap.zig");
+pub const mem = @import("std/mem.zig");
+pub const array_list = @import("std/array_list.zig");
+pub const fs = @import("std/fs.zig");
 
 pub const TestError = error{
     TestUnexpectedResult,
@@ -23,27 +26,15 @@ pub fn expectEqual(comptime T: type, expected: T, actual: T) TestError!void {
 }
 
 pub fn memEql(comptime T: type, a: []const T, b: []const T) bool {
-    if (a.len != b.len) {
-        return false;
-    }
-    for (0..a.len) |i| {
-        if (a[i] != b[i]) {
-            return false;
-        }
-    }
-    return true;
+    return mem.eql(T, a, b);
 }
 
 pub fn memSet(comptime T: type, dest: []T, value: T) void {
-    for (dest) |*slot| {
-        slot.* = value;
-    }
+    mem.set(T, dest, value);
 }
 
 pub fn memCopy(comptime T: type, dest: []T, src: []const T) void {
-    for (0..src.len) |i| {
-        dest[i] = src[i];
-    }
+    mem.copyForwards(T, dest, src);
 }
 
 pub fn writeStdout(data: []const u8) isize {

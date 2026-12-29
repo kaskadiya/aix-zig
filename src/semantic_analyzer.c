@@ -140,6 +140,12 @@ static SemanticType *make_optional_type(MemoryArena *arena, SemanticType *child_
         type->size_bytes = 4U;
         type->align_bytes = 4U;
         type->data.optional_type.flag_offset = 0U;
+    } else if (child_type->kind == SEM_TYPE_SLICE ||
+               (child_type->kind == SEM_TYPE_INTEGER && child_type->data.integer.bit_width == 64U)) {
+        type->data.optional_type.is_null_pointer_opt = BOOL_FALSE;
+        type->size_bytes = 12U;
+        type->align_bytes = 4U;
+        type->data.optional_type.flag_offset = 8U;
     } else {
         type->data.optional_type.is_null_pointer_opt = BOOL_FALSE;
         type->size_bytes = 8U;
@@ -1236,7 +1242,16 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
             break;
         }
         case TYPE_EXPR_CALL: {
-            SymbolEntry *gsym = lookup_symbol(analyzer, type_expr->data.type_call.callee_name);
+            SymbolEntry *gsym = NULL;
+            if (type_expr->data.type_call.callee_module != NULL) {
+                SemanticType *mtype = resolve_type_expression(analyzer, type_expr->data.type_call.callee_module);
+                if (mtype != NULL && mtype->kind == SEM_TYPE_MODULE) {
+                    gsym = lookup_symbol_in_scope(mtype->data.module_type.module_scope,
+                                                  type_expr->data.type_call.callee_name);
+                }
+            } else {
+                gsym = lookup_symbol(analyzer, type_expr->data.type_call.callee_name);
+            }
             if (gsym != NULL && gsym->kind == SYMBOL_GENERIC_FUNCTION) {
                 result = instantiate_generic_type(analyzer, gsym,
                                                   type_expr->data.type_call.first_arg,
@@ -1743,6 +1758,11 @@ static SemanticType *instantiate_generic_type(SemanticAnalyzer *analyzer,
     GenericInstanceEntry *inst;
     Declaration *cloned;
     LexicalScope *saved_scope;
+    SemanticType *saved_ret;
+    int32_t_c89 saved_locals;
+    uint32_t_c89 saved_loop;
+    LabelAnalysisEntry *saved_label;
+    SemanticType *saved_container;
     Statement *s;
     SemanticType *result_type = analyzer->type_i32;
 
@@ -1778,6 +1798,11 @@ static SemanticType *instantiate_generic_type(SemanticAnalyzer *analyzer,
 
     cloned = ast_clone_declaration(analyzer->arena, tmpl);
     saved_scope = analyzer->current_scope;
+    saved_ret = analyzer->current_return_type;
+    saved_locals = analyzer->current_local_bytes;
+    saved_loop = analyzer->loop_depth;
+    saved_label = analyzer->current_label;
+    saved_container = analyzer->current_container_type;
     if (gen_sym->defining_scope != NULL) {
         analyzer->current_scope = gen_sym->defining_scope;
     }
@@ -1789,13 +1814,20 @@ static SemanticType *instantiate_generic_type(SemanticAnalyzer *analyzer,
         if (p->is_comptime) {
             if (p->type_expr->kind == TYPE_EXPR_NAMED &&
                 string_slice_equals_cstr(p->type_expr->data.named.name, "type")) {
-                SemanticType *targ = evaluate_type_arg_expr(analyzer, a->expression);
+                LexicalScope *inst_scope = analyzer->current_scope;
+                SemanticType *targ;
+                analyzer->current_scope = saved_scope;
+                targ = evaluate_type_arg_expr(analyzer, a->expression);
+                analyzer->current_scope = inst_scope;
                 (void)define_symbol(analyzer, SYMBOL_TYPE, p->name, targ,
                                     BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
             } else {
+                LexicalScope *inst_scope = analyzer->current_scope;
                 int32_t_c89 cval = 0;
                 SymbolEntry *csym;
+                analyzer->current_scope = saved_scope;
                 (void)evaluate_constant_int(analyzer, a->expression, &cval);
+                analyzer->current_scope = inst_scope;
                 csym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE, p->name, analyzer->type_i32,
                                      BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
                 csym->has_const_int_value = BOOL_TRUE;
@@ -1834,6 +1866,11 @@ static SemanticType *instantiate_generic_type(SemanticAnalyzer *analyzer,
     }
 
     analyzer->current_scope = saved_scope;
+    analyzer->current_return_type = saved_ret;
+    analyzer->current_local_bytes = saved_locals;
+    analyzer->loop_depth = saved_loop;
+    analyzer->current_label = saved_label;
+    analyzer->current_container_type = saved_container;
 
     inst = (GenericInstanceEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(GenericInstanceEntry));
     inst->template_decl = tmpl;
@@ -1931,13 +1968,20 @@ static SymbolEntry *instantiate_generic_function(SemanticAnalyzer *analyzer,
         if (p->is_comptime) {
             if (a != NULL && p->type_expr->kind == TYPE_EXPR_NAMED &&
                 string_slice_equals_cstr(p->type_expr->data.named.name, "type")) {
-                SemanticType *targ = evaluate_type_arg_expr(analyzer, a->expression);
+                LexicalScope *inst_scope = analyzer->current_scope;
+                SemanticType *targ;
+                analyzer->current_scope = saved_scope;
+                targ = evaluate_type_arg_expr(analyzer, a->expression);
+                analyzer->current_scope = inst_scope;
                 (void)define_symbol(analyzer, SYMBOL_TYPE, p->name, targ,
                                     BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
             } else if (a != NULL) {
+                LexicalScope *inst_scope = analyzer->current_scope;
                 int32_t_c89 cval = 0;
                 SymbolEntry *csym;
+                analyzer->current_scope = saved_scope;
                 (void)evaluate_constant_int(analyzer, a->expression, &cval);
+                analyzer->current_scope = inst_scope;
                 csym = define_symbol(analyzer, SYMBOL_LOCAL_VARIABLE, p->name, analyzer->type_i32,
                                      BOOL_TRUE, BOOL_FALSE, LINKAGE_INTERNAL, p->location);
                 csym->has_const_int_value = BOOL_TRUE;
@@ -2660,6 +2704,14 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                         fa->data.field_access.base->data.field_access.resolved_module_symbol->kind == SYMBOL_TYPE) {
                         is_type_receiver = BOOL_TRUE;
                     }
+                    if (fa->data.field_access.base->kind == EXPR_CALL &&
+                        base_type != NULL &&
+                        (base_type->kind == SEM_TYPE_STRUCT || base_type->kind == SEM_TYPE_OPAQUE)) {
+                        Expression *inner_call = fa->data.field_access.base;
+                        if (inner_call->data.call.resolved_method == NULL) {
+                            is_type_receiver = BOOL_TRUE;
+                        }
+                    }
                 }
 
                 if (fn_type == NULL && base_type != NULL && base_type->kind == SEM_TYPE_MODULE) {
@@ -2671,24 +2723,35 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                         fa->resolved_type = fn_type;
                         expr->data.call.resolved_method = msym;
                     } else if (msym != NULL && msym->is_public && msym->kind == SYMBOL_GENERIC_FUNCTION) {
-                        uint32_t_c89 cmask = 0U;
-                        SymbolEntry *spec = instantiate_generic_function(analyzer, msym,
-                                                                         expr->data.call.first_arg,
-                                                                         &cmask, expr->location);
-                        uint32_t_c89 aidx = 0U;
-                        expr->data.call.resolved_method = spec;
-                        expr->data.call.comptime_arg_mask = cmask;
-                        fn_type = spec->type;
-                        param = fn_type->data.function.first_param;
-                        for (arg = expr->data.call.first_arg; arg != NULL; arg = arg->next, aidx += 1U) {
-                            if ((cmask & (1U << aidx)) == 0U) {
-                                SemanticType *ptype = (param != NULL) ? param->param_type : NULL;
-                                (void)analyze_expression(analyzer, arg->expression, ptype);
-                                if (param != NULL) param = param->next;
-                            }
+                        if (msym->generic_decl != NULL &&
+                            msym->generic_decl->data.function.return_type != NULL &&
+                            msym->generic_decl->data.function.return_type->kind == TYPE_EXPR_NAMED &&
+                            string_slice_equals_cstr(msym->generic_decl->data.function.return_type->data.named.name, "type")) {
+                            result = instantiate_generic_type(analyzer, msym,
+                                                              expr->data.call.first_arg,
+                                                              expr->location);
+                            break;
                         }
-                        result = fn_type->data.function.return_type;
-                        break;
+                        {
+                            uint32_t_c89 cmask = 0U;
+                            SymbolEntry *spec = instantiate_generic_function(analyzer, msym,
+                                                                             expr->data.call.first_arg,
+                                                                             &cmask, expr->location);
+                            uint32_t_c89 aidx = 0U;
+                            expr->data.call.resolved_method = spec;
+                            expr->data.call.comptime_arg_mask = cmask;
+                            fn_type = spec->type;
+                            param = fn_type->data.function.first_param;
+                            for (arg = expr->data.call.first_arg; arg != NULL; arg = arg->next, aidx += 1U) {
+                                if ((cmask & (1U << aidx)) == 0U) {
+                                    SemanticType *ptype = (param != NULL) ? param->param_type : NULL;
+                                    (void)analyze_expression(analyzer, arg->expression, ptype);
+                                    if (param != NULL) param = param->next;
+                                }
+                            }
+                            result = fn_type->data.function.return_type;
+                            break;
+                        }
                     }
                 }
 
@@ -3792,6 +3855,20 @@ static void register_struct_methods(SemanticAnalyzer *analyzer,
 
     analyzer->current_container_type = struct_type;
     struct_type->data.struct_type.struct_name = struct_name;
+
+    for (member = type_expr->data.struct_type.first_decl; member != NULL; member = member->next) {
+        if (member->kind == DECL_TYPE_ALIAS) {
+            SemanticType *mt = resolve_type_expression(analyzer, member->data.type_alias.aliased_type);
+            member->resolved_symbol = define_symbol(analyzer, SYMBOL_TYPE, member->name, mt,
+                                                    BOOL_TRUE, member->is_public, member->linkage, member->location);
+        } else if (member->kind == DECL_VARIABLE && member->data.variable.is_const &&
+                   member->data.variable.initializer != NULL &&
+                   member->data.variable.initializer->kind == EXPR_BUILTIN_CALL &&
+                   string_slice_equals_cstr(member->data.variable.initializer->data.builtin_call.builtin_name, "@This")) {
+            member->resolved_symbol = define_symbol(analyzer, SYMBOL_TYPE, member->name, struct_type,
+                                                    BOOL_TRUE, member->is_public, member->linkage, member->location);
+        }
+    }
 
     for (member = type_expr->data.struct_type.first_decl; member != NULL; ) {
         Declaration *next_member = member->next;

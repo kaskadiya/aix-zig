@@ -122,14 +122,17 @@ static bool_c89 type_is_two_word(const SemanticType *type) {
     if (type_is_64_int(type)) {
         return BOOL_TRUE;
     }
-    if (type->kind == SEM_TYPE_OPTIONAL && !type->data.optional_type.is_null_pointer_opt) {
+    if (type->kind == SEM_TYPE_OPTIONAL && !type->data.optional_type.is_null_pointer_opt &&
+        type->size_bytes == 8U) {
         return BOOL_TRUE;
     }
     return BOOL_FALSE;
 }
 
 static bool_c89 type_is_three_word(const SemanticType *type) {
-    return type != NULL && type->kind == SEM_TYPE_ERROR_UNION && type->size_bytes == 12U;
+    return type != NULL &&
+           (type->kind == SEM_TYPE_ERROR_UNION || type->kind == SEM_TYPE_OPTIONAL) &&
+           type->size_bytes == 12U;
 }
 
 static bool_c89 type_is_128_int(const SemanticType *type) {
@@ -689,6 +692,12 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
             emitter->pending_call_sret_frame_offset = -1;
             return;
         }
+        if ((init_expr->kind == EXPR_TRY || init_expr->kind == EXPR_CATCH || init_expr->kind == EXPR_ORELSE) &&
+            target_type->size_bytes <= 4U) {
+            emit_expression_as_type(emitter, init_expr, target_type);
+            fprintf(emitter->output, "    stw 3, %ld(31)\n", (long)local_frame_offset);
+            return;
+        }
         emit_lvalue_address(emitter, init_expr);
         fprintf(emitter->output, "    mr 4, 3\n");
         fprintf(emitter->output, "    addi 3, 31, %ld\n", (long)local_frame_offset);
@@ -744,10 +753,14 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
     }
 
     if (target_type != NULL && target_type->kind == SEM_TYPE_OPTIONAL) {
+        bool_c89 is_three = type_is_three_word(target_type);
         if (expr->kind == EXPR_NULL_LITERAL) {
             emit_load_immediate(emitter, 3, 0);
             if (!target_type->data.optional_type.is_null_pointer_opt) {
                 emit_load_immediate(emitter, 4, 0);
+                if (is_three) {
+                    emit_load_immediate(emitter, 5, 0);
+                }
             }
             return;
         }
@@ -757,7 +770,7 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
         }
         emit_expression(emitter, expr);
         if (!target_type->data.optional_type.is_null_pointer_opt) {
-            emit_load_immediate(emitter, 4, 1);
+            emit_load_immediate(emitter, is_three ? 5 : 4, 1);
         }
         return;
     }
@@ -785,6 +798,17 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
             emit_expression(emitter, expr);
             emit_load_immediate(emitter, 3, 0);
             emit_load_immediate(emitter, 4, 0);
+            return;
+        }
+        if (expr->kind == EXPR_STRUCT_INITIALIZER &&
+            target_type->data.error_union.payload_type != NULL &&
+            target_type->data.error_union.payload_type->size_bytes <= 4U) {
+            int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+            emitter->temp_depth += 1;
+            emit_initializer_into_addr(emitter, expr, tmp_off, target_type->data.error_union.payload_type);
+            fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)tmp_off);
+            emitter->temp_depth -= 1;
+            emit_load_immediate(emitter, is_three ? 5 : 4, 0);
             return;
         }
         emit_expression(emitter, expr);
@@ -1945,9 +1969,10 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 expr->data.binary.left->resolved_type->kind == SEM_TYPE_OPTIONAL &&
                 expr->data.binary.right->kind == EXPR_NULL_LITERAL) {
                 bool_c89 is_ptr_opt = expr->data.binary.left->resolved_type->data.optional_type.is_null_pointer_opt;
+                bool_c89 is_three = type_is_three_word(expr->data.binary.left->resolved_type);
                 emit_expression(emitter, expr->data.binary.left);
                 if (!is_ptr_opt) {
-                    fprintf(emitter->output, "    mr 3, 4\n");
+                    fprintf(emitter->output, "    mr 3, %d\n", is_three ? 5 : 4);
                 }
                 emit_load_immediate(emitter, 4, 0);
                 emit_comparison(emitter, op, BOOL_FALSE);
@@ -2077,9 +2102,10 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             SemanticType *ot = expr->data.unwrap_optional.operand->resolved_type;
             bool_c89 is_ptr_opt = (ot != NULL && ot->kind == SEM_TYPE_OPTIONAL &&
                                    ot->data.optional_type.is_null_pointer_opt);
+            int flag_reg = is_ptr_opt ? 3 : (type_is_three_word(ot) ? 5 : 4);
             uint32_t_c89 lbl_ok = allocate_label(emitter);
             emit_expression(emitter, expr->data.unwrap_optional.operand);
-            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_ptr_opt ? 3 : 4);
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", flag_reg);
             fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_ok);
             fprintf(emitter->output, "    tw 31, 0, 0\n");
             fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
@@ -2091,9 +2117,10 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             SemanticType *lt = expr->data.orelse_expr.left->resolved_type;
             bool_c89 is_ptr_opt = (lt != NULL && lt->kind == SEM_TYPE_OPTIONAL &&
                                    lt->data.optional_type.is_null_pointer_opt);
+            int flag_reg = is_ptr_opt ? 3 : (type_is_three_word(lt) ? 5 : 4);
 
             emit_expression(emitter, expr->data.orelse_expr.left);
-            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_ptr_opt ? 3 : 4);
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", flag_reg);
             fprintf(emitter->output, "    bne L_%lu\n", (unsigned long)lbl_done);
             if (expr->data.orelse_expr.fallback_stmt != NULL) {
                 emit_statement(emitter, expr->data.orelse_expr.fallback_stmt);
@@ -2620,7 +2647,8 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
                               !ct->data.optional_type.is_null_pointer_opt);
 
             emit_expression(emitter, stmt->data.if_stmt.condition);
-            fprintf(emitter->output, "    cmpwi 0, %d, 0\n", is_non_ptr_opt ? 4 : 3);
+            fprintf(emitter->output, "    cmpwi 0, %d, 0\n",
+                    is_non_ptr_opt ? (type_is_three_word(ct) ? 5 : 4) : 3);
             if (stmt->data.if_stmt.else_branch != NULL) {
                 fprintf(emitter->output, "    beq L_%lu\n", (unsigned long)lbl_else);
                 if (stmt->data.if_stmt.has_capture && stmt->data.if_stmt.capture_symbol != NULL) {

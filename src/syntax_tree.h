@@ -82,6 +82,7 @@ struct TypeExpression {
             StringSlice type_name;
         } qualified;
         struct {
+            struct TypeExpression *callee_module;
             StringSlice callee_name;
             ExpressionListItem *first_arg;
             uint32_t_c89 arg_count;

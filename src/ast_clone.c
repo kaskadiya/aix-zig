@@ -87,6 +87,7 @@ TypeExpression *ast_clone_type_expr(MemoryArena *arena, const TypeExpression *sr
             dst->data.typeof_type.target_expr = ast_clone_expression(arena, src->data.typeof_type.target_expr);
             break;
         case TYPE_EXPR_CALL:
+            dst->data.type_call.callee_module = ast_clone_type_expr(arena, src->data.type_call.callee_module);
             dst->data.type_call.first_arg = clone_expr_list(arena, src->data.type_call.first_arg);
             break;
         case TYPE_EXPR_POINTER:
