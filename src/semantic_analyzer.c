@@ -3109,6 +3109,19 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 result = analyzer->type_i32;
                 break;
             }
+            if (base_type->kind == SEM_TYPE_ENUM) {
+                SemanticEnumVariant *var = find_enum_variant(base_type, expr->data.field_access.field_name);
+                if (var != NULL) {
+                    expr->data.field_access.resolved_offset = var->value;
+                    result = base_type;
+                    break;
+                }
+                diagnostic_report_error_with_slice(analyzer->diagnostics, expr->location,
+                                                   "unknown enum variant",
+                                                   expr->data.field_access.field_name);
+                result = base_type;
+                break;
+            }
             if (base_type->kind == SEM_TYPE_POINTER &&
                 (base_type->data.pointer.element_type->kind == SEM_TYPE_STRUCT ||
                  base_type->data.pointer.element_type->kind == SEM_TYPE_UNION)) {

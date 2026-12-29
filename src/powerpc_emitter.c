@@ -2341,10 +2341,8 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 }
                 break;
             }
-            if (expr->data.field_access.base->kind == EXPR_IDENTIFIER &&
-                expr->data.field_access.base->data.identifier.resolved_symbol != NULL &&
-                expr->data.field_access.base->data.identifier.resolved_symbol->kind == SYMBOL_TYPE &&
-                expr->data.field_access.base->data.identifier.resolved_symbol->type->kind == SEM_TYPE_ENUM) {
+            if (expr->data.field_access.base->resolved_type != NULL &&
+                expr->data.field_access.base->resolved_type->kind == SEM_TYPE_ENUM) {
                 emit_load_immediate(emitter, 3, expr->data.field_access.resolved_offset);
                 break;
             }

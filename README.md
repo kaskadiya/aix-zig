@@ -27,6 +27,7 @@ CC=gcc sh scripts/build_compiler.sh
 ## Usage
 
 ```sh
+build/zig_compiler build [step] [-Doptimize=ReleaseSafe] [--build-file build.zig] [--prefix zig-out]
 build/zig_compiler build-exe -o hello hello.zig
 build/zig_compiler build-obj -o hello.o hello.zig
 build/zig_compiler build-lib -o libhello.a hello.zig
@@ -48,7 +49,7 @@ Common options:
 
 ## Verification
 
-Run the 53-test suite natively on AIX 4.3:
+Run the 56-test suite natively on AIX 4.3:
 
 ```sh
 sh scripts/verify_compiler.sh
@@ -87,10 +88,11 @@ All modules are written in Zig 0.17.1 and re-exported from `lib/std.zig`:
 - `std.net`: AIX 4.3 BSD 4.4 `SockAddrIn`, `Ip4Address`, `TcpListener`, `TcpStream`.
 - `std.crypto`: Streaming/one-shot SHA-256, HMAC-SHA256, Xorshift32 `Prng`, `timingSafeEql`.
 - `std.json`: `Scanner`, `findObjectFieldRaw`, `parseIntField`, `parseBoolField`, `JsonWriter`.
+- `std.Build`: Native `build.zig` build system (`Builder`, `CompileStep`, `RunStep`, `Step`, `OptimizeMode`, `addExecutable`, `addObject`, `addStaticLibrary`, `addTest`, `installArtifact`, `addRunArtifact`, custom steps, `-Doptimize=...`, `--build-file`, `--prefix`).
 
 ## Unsupported
 
-- `build.zig` build system and package manager.
+- Package manager (`build.zig.zon`).
 - Global graph-coloring register allocator and SSA mid-end IR (optimization is currently a multi-pass PowerPC 604 peephole optimizer plus safety-check stripping in `ReleaseFast`/`ReleaseSmall`).
 - Extended-precision software floating-point types (`f80`, `f128`; `f16`, `f32`, and `f64` are supported).
 - `async`/`await`/`anyframe` coroutines.

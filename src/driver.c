@@ -17,7 +17,8 @@ typedef enum DriverMode {
     DRIVER_MODE_BUILD_LIB,
     DRIVER_MODE_EMIT_ASM,
     DRIVER_MODE_RUN_EXE,
-    DRIVER_MODE_RUN_TEST
+    DRIVER_MODE_RUN_TEST,
+    DRIVER_MODE_BUILD_SYSTEM
 } DriverMode;
 
 static char *read_entire_file(const char *path, size_t *out_length) {
@@ -64,6 +65,7 @@ static void print_usage(const char *program_name) {
     fprintf(stderr,
             "Usage: %s [command] [options] input_file.zig\n"
             "Commands:\n"
+            "  build             Execute a project build.zig script\n"
             "  build-exe         Compile and link an AIX 4.3 executable (default)\n"
             "  build-obj         Compile and assemble an XCOFF object file (.o)\n"
             "  build-lib         Compile and archive a static XCOFF library (.a)\n"
@@ -84,6 +86,91 @@ static void print_usage(const char *program_name) {
             "  -l<name>          Link against library (e.g. -lm)\n"
             "  --zig-lib-dir <d> Specify standard library directory for @import(\"std\")\n"
             "  -h, --help        Display this usage summary\n");
+    fprintf(stderr,
+            "Build Options (for 'build' command):\n"
+            "  [step]            Named build step (default: install)\n"
+            "  -Doptimize=<m>    Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall\n"
+            "  --build-file <p>  Path to build.zig (default: build.zig)\n"
+            "  --prefix <dir>    Install prefix directory (default: zig-out)\n");
+}
+
+static void write_zig_escaped_string(FILE *fp, const char *str) {
+    const char *p = str;
+    fputc('"', fp);
+    while (*p != '\0') {
+        if (*p == '\\' || *p == '"') {
+            fputc('\\', fp);
+        }
+        fputc(*p, fp);
+        p += 1;
+    }
+    fputc('"', fp);
+}
+
+static int generate_build_runner_source(const char *build_file_path,
+                                        const char *compiler_path,
+                                        const char *prefix_dir,
+                                        const char *optimize_mode_name,
+                                        const char *requested_step,
+                                        const char *std_lib_dir,
+                                        char *out_runner_path,
+                                        size_t out_runner_cap) {
+    const char *last_slash = NULL;
+    const char *p = build_file_path;
+    const char *base_name;
+    size_t dir_len = 0U;
+    FILE *fp;
+
+    while (*p != '\0') {
+        if (*p == '/' || *p == '\\') {
+            last_slash = p;
+        }
+        p += 1;
+    }
+
+    if (last_slash != NULL) {
+        dir_len = (size_t)(last_slash - build_file_path) + 1U;
+        base_name = last_slash + 1;
+    } else {
+        base_name = build_file_path;
+    }
+
+    if (dir_len + 28U >= out_runner_cap) {
+        fprintf(stderr, "zig_compiler: build file path too long\n");
+        return 1;
+    }
+
+    if (dir_len > 0U) {
+        memcpy(out_runner_path, build_file_path, dir_len);
+    }
+    strcpy(out_runner_path + dir_len, ".zig_build_runner_tmp.zig");
+
+    fp = fopen(out_runner_path, "wb");
+    if (fp == NULL) {
+        fprintf(stderr, "zig_compiler: failed to create temporary build runner '%s'\n", out_runner_path);
+        out_runner_path[0] = '\0';
+        return 1;
+    }
+
+    fprintf(fp, "const std = @import(\"std\");\n");
+    fprintf(fp, "const user_build = @import(");
+    write_zig_escaped_string(fp, base_name);
+    fprintf(fp, ");\n\n");
+    fprintf(fp, "pub fn main() i32 {\n");
+    fprintf(fp, "    var b: std.Build.Builder = std.Build.Builder.init(");
+    write_zig_escaped_string(fp, compiler_path);
+    fprintf(fp, ", ");
+    write_zig_escaped_string(fp, prefix_dir);
+    fprintf(fp, ", std.Build.OptimizeMode.%s, ", optimize_mode_name);
+    write_zig_escaped_string(fp, requested_step);
+    fprintf(fp, ", ");
+    write_zig_escaped_string(fp, (std_lib_dir != NULL) ? std_lib_dir : "");
+    fprintf(fp, ");\n");
+    fprintf(fp, "    user_build.build(&b);\n");
+    fprintf(fp, "    return b.execute();\n");
+    fprintf(fp, "}\n");
+    fclose(fp);
+    return 0;
 }
 
 static int normalize_system_exit_code(int raw_status) {
@@ -166,6 +253,13 @@ int main(int argc, char **argv) {
     bool_c89 emit_test_runner = BOOL_FALSE;
     bool_c89 enable_optimizer = BOOL_FALSE;
     bool_c89 strip_safety_checks = BOOL_FALSE;
+    bool_c89 build_emit_asm_only = BOOL_FALSE;
+    bool_c89 is_build_runner = BOOL_FALSE;
+    const char *build_file_path = "build.zig";
+    const char *build_prefix_dir = "zig-out";
+    const char *build_step_name = "install";
+    const char *build_optimize_name = "Debug";
+    char generated_runner_path[512];
     char extra_ld_flags[1024];
     int i = 1;
 
@@ -186,9 +280,13 @@ int main(int argc, char **argv) {
     int exit_code = 0;
 
     extra_ld_flags[0] = '\0';
+    generated_runner_path[0] = '\0';
 
     if (argc >= 2) {
-        if (strcmp(argv[1], "build-exe") == 0) {
+        if (strcmp(argv[1], "build") == 0) {
+            mode = DRIVER_MODE_BUILD_SYSTEM;
+            i = 2;
+        } else if (strcmp(argv[1], "build-exe") == 0) {
             mode = DRIVER_MODE_BUILD_EXE;
             i = 2;
         } else if (strcmp(argv[1], "build-obj") == 0) {
@@ -210,6 +308,69 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (mode == DRIVER_MODE_BUILD_SYSTEM) {
+        for (; i < argc; i += 1) {
+            if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "-S") == 0) {
+                build_emit_asm_only = BOOL_TRUE;
+            } else if (strcmp(argv[i], "-o") == 0) {
+                if (i + 1 >= argc) {
+                    print_usage(argv[0]);
+                    return 1;
+                }
+                output_path = argv[++i];
+            } else if (strcmp(argv[i], "--build-file") == 0) {
+                if (i + 1 >= argc) {
+                    print_usage(argv[0]);
+                    return 1;
+                }
+                build_file_path = argv[++i];
+            } else if (strcmp(argv[i], "--prefix") == 0) {
+                if (i + 1 >= argc) {
+                    print_usage(argv[0]);
+                    return 1;
+                }
+                build_prefix_dir = argv[++i];
+            } else if (strcmp(argv[i], "--zig-lib-dir") == 0) {
+                if (i + 1 >= argc) {
+                    print_usage(argv[0]);
+                    return 1;
+                }
+                std_lib_dir = argv[++i];
+            } else if (strncmp(argv[i], "-Doptimize=", 11U) == 0) {
+                const char *om = argv[i] + 11;
+                if (strcmp(om, "Debug") == 0 || strcmp(om, "ReleaseSafe") == 0 ||
+                    strcmp(om, "ReleaseFast") == 0 || strcmp(om, "ReleaseSmall") == 0) {
+                    build_optimize_name = om;
+                } else {
+                    fprintf(stderr, "zig_compiler: unrecognized -Doptimize value '%s'\n", om);
+                    return 1;
+                }
+            } else if (argv[i][0] == '-') {
+                fprintf(stderr, "zig_compiler: unrecognized build option '%s'\n", argv[i]);
+                print_usage(argv[0]);
+                return 1;
+            } else {
+                build_step_name = argv[i];
+            }
+        }
+
+        if (generate_build_runner_source(build_file_path,
+                                         argv[0],
+                                         build_prefix_dir,
+                                         build_optimize_name,
+                                         build_step_name,
+                                         std_lib_dir,
+                                         generated_runner_path,
+                                         sizeof(generated_runner_path)) != 0) {
+            return 1;
+        }
+        input_path = generated_runner_path;
+        is_build_runner = BOOL_TRUE;
+        mode = build_emit_asm_only ? DRIVER_MODE_EMIT_ASM : DRIVER_MODE_RUN_EXE;
+    } else {
     for (; i < argc; i += 1) {
         if (strcmp(argv[i], "-S") == 0) {
             mode = DRIVER_MODE_EMIT_ASM;
@@ -286,6 +447,7 @@ int main(int argc, char **argv) {
             input_path = argv[i];
         }
     }
+    }
 
     if (input_path == NULL) {
         print_usage(argv[0]);
@@ -294,6 +456,9 @@ int main(int argc, char **argv) {
 
     source_buffer = read_entire_file(input_path, &source_length);
     if (source_buffer == NULL) {
+        if (generated_runner_path[0] != '\0') {
+            remove(generated_runner_path);
+        }
         return 1;
     }
 
@@ -315,6 +480,9 @@ int main(int argc, char **argv) {
                 (unsigned long)diagnostics.error_count);
         memory_arena_release(&arena);
         free(source_buffer);
+        if (generated_runner_path[0] != '\0') {
+            remove(generated_runner_path);
+        }
         return 1;
     }
 
@@ -326,7 +494,11 @@ int main(int argc, char **argv) {
             final_out = (output_path != NULL) ? output_path : "output.o";
         } else if (mode == DRIVER_MODE_BUILD_LIB) {
             final_out = (output_path != NULL) ? output_path : "liboutput.a";
-        } else if (mode == DRIVER_MODE_RUN_EXE || mode == DRIVER_MODE_RUN_TEST) {
+        } else if (is_build_runner) {
+            final_out = (output_path != NULL) ? output_path : "/tmp/zig_build_runner_tmp";
+        } else if (mode == DRIVER_MODE_RUN_TEST) {
+            final_out = (output_path != NULL) ? output_path : "/tmp/zig_test_tmp";
+        } else if (mode == DRIVER_MODE_RUN_EXE) {
             final_out = (output_path != NULL) ? output_path : "/tmp/zig_run_tmp";
         } else {
             final_out = (output_path != NULL) ? output_path : "a.out";
@@ -402,5 +574,8 @@ int main(int argc, char **argv) {
 
     memory_arena_release(&arena);
     free(source_buffer);
+    if (generated_runner_path[0] != '\0') {
+        remove(generated_runner_path);
+    }
     return exit_code;
 }

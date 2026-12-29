@@ -232,6 +232,45 @@ else
     FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
 fi
 
+# Verify native build.zig build system (install, run, test)
+BUILD_PREFIX="$OUT_DIR/zig_out_sample"
+if "$COMPILER" build --build-file tests/build_sample/build.zig -Doptimize=ReleaseSafe --prefix "$BUILD_PREFIX" && [ -f "$BUILD_PREFIX/lib/libhello_lib.a" ]; then
+    set +e
+    "$BUILD_PREFIX/bin/hello_build"
+    bs_rc=$?
+    set -e
+    if [ "$bs_rc" -eq 66 ]; then
+        echo "PASS: build_system_install (exit 66 + libhello_lib.a)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: build_system_install (expected 66, got $bs_rc)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+else
+    echo "FAIL: build_system_install (build failed)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+set +e
+"$COMPILER" build run --build-file tests/build_sample/build.zig --prefix "$BUILD_PREFIX"
+bs_run_rc=$?
+set -e
+if [ "$bs_run_rc" -eq 66 ]; then
+    echo "PASS: build_system_run (exit 66)"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: build_system_run (expected 66, got $bs_run_rc)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+if "$COMPILER" build test --build-file tests/build_sample/build.zig --prefix "$BUILD_PREFIX"; then
+    echo "PASS: build_system_test"
+    PASS_COUNT=`expr "$PASS_COUNT" + 1`
+else
+    echo "FAIL: build_system_test"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1
