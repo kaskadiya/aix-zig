@@ -98,6 +98,10 @@ run_exit_test "labeled_blocks_and_loops" "tests/test_labeled_blocks.zig" 48
 run_exit_test "comptime_generics" "tests/test_comptime_generics.zig" 55
 run_exit_test "comptime_reflection_and_splat" "tests/test_comptime_reflection.zig" 70
 run_exit_test "safety_traps_and_unreachable" "tests/test_safety_traps.zig" 40
+run_exit_test "comptime_blocks_and_inline_for" "tests/test_comptime_inline_for.zig" 27
+run_exit_test "tuples" "tests/test_tuples.zig" 46
+run_exit_test "narrow_bitwidth_integers" "tests/test_narrow_ints.zig" 129
+run_exit_test "multiline_strings_and_sentinel_slices" "tests/test_strings_and_slices.zig" 24
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_reject_test "zig_017_reject_removed_syntax" "tests/test_zig_017_reject.zig"
 

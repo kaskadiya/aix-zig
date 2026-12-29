@@ -420,9 +420,76 @@ static bool_c89 evaluate_constant_int(SemanticAnalyzer *analyzer,
                 default:                   return BOOL_FALSE;
             }
         }
+        case EXPR_BUILTIN_CALL: {
+            if (string_slice_equals_cstr(expr->data.builtin_call.builtin_name, "@sizeOf") &&
+                expr->data.builtin_call.type_arg != NULL) {
+                SemanticType *t = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
+                *out_value = (int32_t_c89)t->size_bytes;
+                return BOOL_TRUE;
+            }
+            if (string_slice_equals_cstr(expr->data.builtin_call.builtin_name, "@alignOf") &&
+                expr->data.builtin_call.type_arg != NULL) {
+                SemanticType *t = resolve_type_expression(analyzer, expr->data.builtin_call.type_arg);
+                *out_value = (int32_t_c89)t->align_bytes;
+                return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
         default:
             return BOOL_FALSE;
     }
+}
+
+static bool_c89 evaluate_constant_bool(SemanticAnalyzer *analyzer,
+                                       Expression *expr,
+                                       bool_c89 *out_value) {
+    if (expr == NULL) {
+        return BOOL_FALSE;
+    }
+    if (expr->kind == EXPR_BOOLEAN_LITERAL) {
+        *out_value = expr->data.boolean_literal.value;
+        return BOOL_TRUE;
+    }
+    if (expr->kind == EXPR_BUILTIN_CALL && expr->data.builtin_call.has_const_bool_result) {
+        *out_value = expr->data.builtin_call.const_bool_result;
+        return BOOL_TRUE;
+    }
+    if (expr->kind == EXPR_UNARY && expr->data.unary.op == UNARY_LOGICAL_NOT) {
+        bool_c89 inner;
+        if (evaluate_constant_bool(analyzer, expr->data.unary.operand, &inner)) {
+            *out_value = inner ? BOOL_FALSE : BOOL_TRUE;
+            return BOOL_TRUE;
+        }
+        return BOOL_FALSE;
+    }
+    if (expr->kind == EXPR_BINARY) {
+        BinaryOperator op = expr->data.binary.op;
+        if (op == BINARY_LOGICAL_AND || op == BINARY_LOGICAL_OR) {
+            bool_c89 lb, rb;
+            if (evaluate_constant_bool(analyzer, expr->data.binary.left, &lb) &&
+                evaluate_constant_bool(analyzer, expr->data.binary.right, &rb)) {
+                *out_value = (op == BINARY_LOGICAL_AND) ? (lb && rb) : (lb || rb);
+                return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
+        {
+            int32_t_c89 li, ri;
+            if (evaluate_constant_int(analyzer, expr->data.binary.left, &li) &&
+                evaluate_constant_int(analyzer, expr->data.binary.right, &ri)) {
+                switch (op) {
+                    case BINARY_EQUAL:         *out_value = (li == ri) ? BOOL_TRUE : BOOL_FALSE; return BOOL_TRUE;
+                    case BINARY_NOT_EQUAL:     *out_value = (li != ri) ? BOOL_TRUE : BOOL_FALSE; return BOOL_TRUE;
+                    case BINARY_LESS:          *out_value = (li < ri)  ? BOOL_TRUE : BOOL_FALSE; return BOOL_TRUE;
+                    case BINARY_LESS_EQUAL:    *out_value = (li <= ri) ? BOOL_TRUE : BOOL_FALSE; return BOOL_TRUE;
+                    case BINARY_GREATER:       *out_value = (li > ri)  ? BOOL_TRUE : BOOL_FALSE; return BOOL_TRUE;
+                    case BINARY_GREATER_EQUAL: *out_value = (li >= ri) ? BOOL_TRUE : BOOL_FALSE; return BOOL_TRUE;
+                    default: break;
+                }
+            }
+        }
+    }
+    return BOOL_FALSE;
 }
 
 /* --------------------------------------------------------------------------
@@ -694,6 +761,24 @@ static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice
     if (string_slice_equals_cstr(name, "comptime_float")) return analyzer->type_comptime_float;
     if (string_slice_equals_cstr(name, "type")) return analyzer->type_type;
     if (string_slice_equals_cstr(name, "anyerror")) return analyzer->type_error_set;
+
+    /* Arbitrary bit-width integers: u1..u64, i1..i64 */
+    if (name.length >= 2U && (name.data[0] == 'u' || name.data[0] == 'i')) {
+        uint32_t_c89 bits = 0U;
+        size_t idx;
+        bool_c89 all_digits = BOOL_TRUE;
+        for (idx = 1U; idx < name.length; idx += 1U) {
+            if (name.data[idx] < '0' || name.data[idx] > '9') {
+                all_digits = BOOL_FALSE;
+                break;
+            }
+            bits = bits * 10U + (uint32_t_c89)(name.data[idx] - '0');
+        }
+        if (all_digits && bits >= 1U && bits <= 64U) {
+            return make_integer_type(analyzer->arena, bits,
+                                     (name.data[0] == 'i') ? BOOL_TRUE : BOOL_FALSE);
+        }
+    }
     return NULL;
 }
 
@@ -813,6 +898,7 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
         case TYPE_EXPR_SLICE: {
             SemanticType *elem = resolve_type_expression(analyzer, type_expr->data.slice.element_type);
             result = make_slice_type(analyzer->arena, type_expr->data.slice.is_const, elem);
+            result->data.slice.has_zero_sentinel = type_expr->data.slice.has_zero_sentinel;
             break;
         }
         case TYPE_EXPR_ARRAY: {
@@ -845,6 +931,7 @@ static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
             result->kind = SEM_TYPE_STRUCT;
             result->data.struct_type.is_extern = type_expr->data.struct_type.is_extern;
             result->data.struct_type.is_packed = type_expr->data.struct_type.is_packed;
+            result->data.struct_type.is_tuple = type_expr->data.struct_type.is_tuple;
             type_expr->resolved_type = result;
 
             for (decl_field = type_expr->data.struct_type.first_field;
@@ -1655,7 +1742,11 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
             break;
 
         case EXPR_STRING_LITERAL:
-            result = analyzer->type_c_string;
+            if (inner_expected != NULL && inner_expected->kind == SEM_TYPE_SLICE) {
+                result = inner_expected;
+            } else {
+                result = analyzer->type_c_string;
+            }
             break;
 
         case EXPR_BOOLEAN_LITERAL:
@@ -1758,6 +1849,30 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
 
         case EXPR_BINARY: {
             BinaryOperator op = expr->data.binary.op;
+            if (op == BINARY_CONCAT) {
+                (void)analyze_expression(analyzer, expr->data.binary.left, NULL);
+                (void)analyze_expression(analyzer, expr->data.binary.right, NULL);
+                if (expr->data.binary.left->kind == EXPR_STRING_LITERAL &&
+                    expr->data.binary.right->kind == EXPR_STRING_LITERAL) {
+                    size_t l1 = expr->data.binary.left->data.string_literal.length;
+                    size_t l2 = expr->data.binary.right->data.string_literal.length;
+                    char *buf = (char *)memory_arena_allocate(analyzer->arena, l1 + l2 + 1U);
+                    memcpy(buf, expr->data.binary.left->data.string_literal.bytes, l1);
+                    memcpy(buf + l1, expr->data.binary.right->data.string_literal.bytes, l2);
+                    buf[l1 + l2] = '\0';
+                    expr->kind = EXPR_STRING_LITERAL;
+                    expr->data.string_literal.bytes = buf;
+                    expr->data.string_literal.length = l1 + l2;
+                    result = (inner_expected != NULL && inner_expected->kind == SEM_TYPE_SLICE)
+                                 ? inner_expected
+                                 : analyzer->type_c_string;
+                    break;
+                }
+                diagnostic_report_error(analyzer->diagnostics, expr->location,
+                                        "'++' currently requires compile-time string literals");
+                result = analyzer->type_c_string;
+                break;
+            }
             if (op == BINARY_LOGICAL_AND || op == BINARY_LOGICAL_OR) {
                 (void)analyze_expression(analyzer, expr->data.binary.left, analyzer->type_bool);
                 (void)analyze_expression(analyzer, expr->data.binary.right, analyzer->type_bool);
@@ -1952,6 +2067,31 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                 result = base_type->data.pointer.element_type;
             } else if (base_type->kind == SEM_TYPE_SLICE) {
                 result = base_type->data.slice.element_type;
+            } else if (base_type->kind == SEM_TYPE_STRUCT && base_type->data.struct_type.is_tuple) {
+                int32_t_c89 tidx = 0;
+                SemanticStructField *f = base_type->data.struct_type.first_field;
+                if (evaluate_constant_int(analyzer, expr->data.index_access.index, &tidx) && tidx >= 0) {
+                    int32_t_c89 k = 0;
+                    while (f != NULL && k < tidx) {
+                        f = f->next;
+                        k += 1;
+                    }
+                    if (f != NULL) {
+                        /* Rewrite tuple indexing t[idx] to field access at resolved_offset */
+                        Expression *base_e = expr->data.index_access.base;
+                        expr->kind = EXPR_FIELD_ACCESS;
+                        expr->data.field_access.base = base_e;
+                        expr->data.field_access.field_name = f->name;
+                        expr->data.field_access.resolved_offset = (int32_t_c89)f->byte_offset;
+                        expr->data.field_access.resolved_method = NULL;
+                        expr->data.field_access.resolved_module_symbol = NULL;
+                        result = f->field_type;
+                        break;
+                    }
+                }
+                diagnostic_report_error(analyzer->diagnostics, expr->location,
+                                        "tuple index out of bounds or not compile-time constant");
+                result = analyzer->type_i32;
             } else {
                 diagnostic_report_error(analyzer->diagnostics, expr->location,
                                         "cannot index non-array/non-pointer expression");
@@ -2279,11 +2419,46 @@ static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
                     (void)analyze_expression(analyzer, item->expression, atype->data.array.element_type);
                 }
                 result = atype;
-            } else {
+            } else if (atype != NULL && atype->kind == SEM_TYPE_STRUCT && atype->data.struct_type.is_tuple) {
+                SemanticStructField *f = atype->data.struct_type.first_field;
                 for (item = expr->data.array_init.first_elem; item != NULL; item = item->next) {
-                    (void)analyze_expression(analyzer, item->expression, NULL);
+                    (void)analyze_expression(analyzer, item->expression, (f != NULL) ? f->field_type : NULL);
+                    if (f != NULL) f = f->next;
                 }
-                result = (atype != NULL) ? atype : analyzer->type_i32;
+                result = atype;
+            } else {
+                /* Anonymous tuple literal .{ a, b, ... } */
+                SemanticType *tup;
+                SemanticStructField *ftail = NULL;
+                uint32_t_c89 offset = 0U;
+                uint32_t_c89 max_align = 1U;
+                uint32_t_c89 idx = 0U;
+
+                tup = (SemanticType *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticType));
+                tup->kind = SEM_TYPE_STRUCT;
+                tup->data.struct_type.is_tuple = BOOL_TRUE;
+                for (item = expr->data.array_init.first_elem; item != NULL; item = item->next, idx += 1U) {
+                    SemanticType *et = analyze_expression(analyzer, item->expression, NULL);
+                    SemanticStructField *sf;
+                    char nbuf[16];
+                    if (et->kind == SEM_TYPE_COMPTIME_INT) et = analyzer->type_i32;
+                    offset = align_up_u32(offset, et->align_bytes);
+                    if (et->align_bytes > max_align) max_align = et->align_bytes;
+                    sf = (SemanticStructField *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SemanticStructField));
+                    sprintf(nbuf, "%lu", (unsigned long)idx);
+                    sf->name.data = memory_arena_duplicate_string(analyzer->arena, nbuf, strlen(nbuf));
+                    sf->name.length = strlen(nbuf);
+                    sf->field_type = et;
+                    sf->byte_offset = offset;
+                    offset += et->size_bytes;
+                    if (ftail == NULL) tup->data.struct_type.first_field = sf;
+                    else ftail->next = sf;
+                    ftail = sf;
+                    tup->data.struct_type.field_count += 1U;
+                }
+                tup->align_bytes = max_align;
+                tup->size_bytes = align_up_u32(offset, max_align);
+                result = tup;
             }
             break;
         }
@@ -2361,6 +2536,17 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             if (stmt->data.var_decl.is_const) {
                 int32_t_c89 cval;
                 if (evaluate_constant_int(analyzer, stmt->data.var_decl.initializer, &cval)) {
+                    if (declared_type->kind == SEM_TYPE_INTEGER &&
+                        declared_type->data.integer.bit_width < 32U) {
+                        uint32_t_c89 bits = declared_type->data.integer.bit_width;
+                        uint32_t_c89 mask = (1U << bits) - 1U;
+                        uint32_t_c89 uval = ((uint32_t_c89)cval) & mask;
+                        if (declared_type->data.integer.is_signed &&
+                            (uval & (1U << (bits - 1U))) != 0U) {
+                            uval |= ~mask;
+                        }
+                        cval = (int32_t_c89)uval;
+                    }
                     sym->has_const_int_value = BOOL_TRUE;
                     sym->const_int_value = cval;
                 }
@@ -2399,19 +2585,10 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             SemanticType *cond_type = analyze_expression(analyzer, stmt->data.if_stmt.condition,
                                                          stmt->data.if_stmt.has_capture ? NULL : analyzer->type_bool);
             if (!stmt->data.if_stmt.has_capture) {
-                Expression *c = stmt->data.if_stmt.condition;
-                if (c->kind == EXPR_BOOLEAN_LITERAL) {
+                bool_c89 cval = BOOL_FALSE;
+                if (evaluate_constant_bool(analyzer, stmt->data.if_stmt.condition, &cval)) {
                     stmt->data.if_stmt.comptime_known = BOOL_TRUE;
-                    stmt->data.if_stmt.comptime_cond_value = c->data.boolean_literal.value;
-                } else if (c->kind == EXPR_BUILTIN_CALL && c->data.builtin_call.has_const_bool_result) {
-                    stmt->data.if_stmt.comptime_known = BOOL_TRUE;
-                    stmt->data.if_stmt.comptime_cond_value = c->data.builtin_call.const_bool_result;
-                } else if (c->kind == EXPR_UNARY && c->data.unary.op == UNARY_LOGICAL_NOT &&
-                           c->data.unary.operand->kind == EXPR_BUILTIN_CALL &&
-                           c->data.unary.operand->data.builtin_call.has_const_bool_result) {
-                    stmt->data.if_stmt.comptime_known = BOOL_TRUE;
-                    stmt->data.if_stmt.comptime_cond_value =
-                        c->data.unary.operand->data.builtin_call.const_bool_result ? BOOL_FALSE : BOOL_TRUE;
+                    stmt->data.if_stmt.comptime_cond_value = cval;
                 }
             }
             if (stmt->data.if_stmt.comptime_known) {
@@ -2493,6 +2670,61 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
             SemanticType *elem_type = analyzer->type_u32;
             LabelAnalysisEntry lentry;
             bool_c89 has_label = (stmt->data.for_stmt.label.length > 0U);
+
+            /* Compile-time unrolling for inline for (start..end) |i| body */
+            if (stmt->data.for_stmt.is_inline && stmt->data.for_stmt.is_range) {
+                int32_t_c89 start_v = 0;
+                int32_t_c89 end_v = 0;
+                if (evaluate_constant_int(analyzer, stmt->data.for_stmt.iterable, &start_v) &&
+                    evaluate_constant_int(analyzer, stmt->data.for_stmt.range_end, &end_v) &&
+                    end_v >= start_v && (end_v - start_v) <= 256) {
+                    Statement *outer_block;
+                    Statement *btail = NULL;
+                    int32_t_c89 k;
+
+                    outer_block = (Statement *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(Statement));
+                    outer_block->kind = STMT_BLOCK;
+                    outer_block->location = stmt->location;
+
+                    for (k = start_v; k < end_v; k += 1) {
+                        Statement *iter_block;
+                        Statement *iter_body = ast_clone_statement(analyzer->arena, stmt->data.for_stmt.body);
+                        iter_block = (Statement *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(Statement));
+                        iter_block->kind = STMT_BLOCK;
+                        iter_block->location = stmt->location;
+
+                        if (!string_slice_equals_cstr(stmt->data.for_stmt.elem_capture, "_")) {
+                            Statement *vdecl;
+                            Expression *lit;
+                            lit = (Expression *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(Expression));
+                            lit->kind = EXPR_INTEGER_LITERAL;
+                            lit->location = stmt->location;
+                            lit->data.integer_literal.value_lo = (uint32_t_c89)k;
+
+                            vdecl = (Statement *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(Statement));
+                            vdecl->kind = STMT_VARIABLE_DECL;
+                            vdecl->location = stmt->location;
+                            vdecl->data.var_decl.is_const = BOOL_TRUE;
+                            vdecl->data.var_decl.name = stmt->data.for_stmt.elem_capture;
+                            vdecl->data.var_decl.initializer = lit;
+                            vdecl->next = iter_body;
+                            iter_block->data.block.first_stmt = vdecl;
+                        } else {
+                            iter_block->data.block.first_stmt = iter_body;
+                        }
+
+                        if (btail == NULL) outer_block->data.block.first_stmt = iter_block;
+                        else btail->next = iter_block;
+                        btail = iter_block;
+                    }
+                    analyze_statement(analyzer, outer_block);
+                    stmt->data.for_stmt.unrolled_block = outer_block;
+                    break;
+                }
+                diagnostic_report_error(analyzer->diagnostics, stmt->location,
+                                        "inline for requires compile-time integer range");
+                break;
+            }
 
             if (stmt->data.for_stmt.is_range) {
                 (void)analyze_expression(analyzer, stmt->data.for_stmt.iterable, analyzer->type_u32);
@@ -2606,6 +2838,7 @@ static void analyze_statement(SemanticAnalyzer *analyzer, Statement *stmt) {
 
         case STMT_DEFER:
         case STMT_ERRDEFER:
+        case STMT_COMPTIME:
             analyze_statement(analyzer, stmt->data.defer_stmt.deferred_stmt);
             break;
     }

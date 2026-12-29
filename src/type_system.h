@@ -78,11 +78,13 @@ struct SemanticType {
         } array;
         struct {
             bool_c89 is_const;
+            bool_c89 has_zero_sentinel;
             SemanticType *element_type;
         } slice;
         struct {
             bool_c89 is_extern;
             bool_c89 is_packed;
+            bool_c89 is_tuple;
             StringSlice struct_name;
             SemanticStructField *first_field;
             uint32_t_c89 field_count;

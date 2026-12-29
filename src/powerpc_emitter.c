@@ -509,6 +509,27 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
     }
 
     if (init_expr->kind == EXPR_ARRAY_INITIALIZER &&
+        target_type != NULL && target_type->kind == SEM_TYPE_STRUCT &&
+        target_type->data.struct_type.is_tuple) {
+        ExpressionListItem *item = init_expr->data.array_init.first_elem;
+        SemanticStructField *sf = target_type->data.struct_type.first_field;
+        while (item != NULL && sf != NULL) {
+            int32_t_c89 foff = local_frame_offset + (int32_t_c89)sf->byte_offset;
+            if (sf->field_type->kind == SEM_TYPE_STRUCT ||
+                sf->field_type->kind == SEM_TYPE_UNION ||
+                sf->field_type->kind == SEM_TYPE_ARRAY) {
+                emit_initializer_into_addr(emitter, item->expression, foff, sf->field_type);
+            } else {
+                emit_expression_as_type(emitter, item->expression, sf->field_type);
+                emit_store_to_addr_reg(emitter, 3, 31, foff, sf->field_type);
+            }
+            item = item->next;
+            sf = sf->next;
+        }
+        return;
+    }
+
+    if (init_expr->kind == EXPR_ARRAY_INITIALIZER &&
         target_type != NULL && target_type->kind == SEM_TYPE_ARRAY) {
         ExpressionListItem *item;
         uint32_t_c89 index = 0U;
@@ -548,9 +569,45 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
  * Coerced expression emission (handles ?T, !T, and 32->64 widening)
  * -------------------------------------------------------------------------- */
 
+static void emit_mask_narrow_int(PowerPcEmitter *emitter, const SemanticType *type) {
+    uint32_t_c89 bits;
+    bool_c89 is_signed;
+
+    if (type == NULL || type->kind != SEM_TYPE_INTEGER) {
+        return;
+    }
+    bits = type->data.integer.bit_width;
+    is_signed = type->data.integer.is_signed;
+    if (bits >= 32U) {
+        return;
+    }
+    if (bits == 8U && is_signed) {
+        fprintf(emitter->output, "    extsb 3, 3\n");
+    } else if (bits == 16U && is_signed) {
+        fprintf(emitter->output, "    extsh 3, 3\n");
+    } else if (!is_signed) {
+        fprintf(emitter->output, "    rlwinm 3, 3, 0, %lu, 31\n", (unsigned long)(32U - bits));
+    } else {
+        uint32_t_c89 sh = 32U - bits;
+        fprintf(emitter->output, "    rlwinm 3, 3, %lu, 0, %lu\n",
+                (unsigned long)sh, (unsigned long)(bits - 1U));
+        fprintf(emitter->output, "    srawi 3, 3, %lu\n", (unsigned long)sh);
+    }
+}
+
 static void emit_expression_as_type(PowerPcEmitter *emitter,
                                     Expression *expr,
                                     const SemanticType *target_type) {
+    if (target_type != NULL && target_type->kind == SEM_TYPE_SLICE &&
+        expr->kind == EXPR_STRING_LITERAL) {
+        uint32_t_c89 str_id = intern_string_literal(emitter,
+                                                    expr->data.string_literal.bytes,
+                                                    expr->data.string_literal.length);
+        fprintf(emitter->output, "    lwz 3, T_str_%lu(2)\n", (unsigned long)str_id);
+        emit_load_immediate(emitter, 4, (int32_t_c89)expr->data.string_literal.length);
+        return;
+    }
+
     if (target_type != NULL && target_type->kind == SEM_TYPE_OPTIONAL) {
         if (expr->kind == EXPR_NULL_LITERAL) {
             emit_load_immediate(emitter, 3, 0);
@@ -900,23 +957,7 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
         string_slice_equals_cstr(name, "@fromBackingInt")) {
         if (arg1 != NULL) {
             emit_expression_as_type(emitter, arg1->expression, expr->resolved_type);
-            if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_INTEGER) {
-                uint32_t_c89 bits = expr->resolved_type->data.integer.bit_width;
-                bool_c89 is_signed = expr->resolved_type->data.integer.is_signed;
-                if (bits == 8U) {
-                    if (is_signed) {
-                        fprintf(emitter->output, "    extsb 3, 3\n");
-                    } else {
-                        fprintf(emitter->output, "    andi. 3, 3, 255\n");
-                    }
-                } else if (bits == 16U) {
-                    if (is_signed) {
-                        fprintf(emitter->output, "    extsh 3, 3\n");
-                    } else {
-                        fprintf(emitter->output, "    andi. 3, 3, 65535\n");
-                    }
-                }
-            }
+            emit_mask_narrow_int(emitter, expr->resolved_type);
         }
         return;
     }
@@ -1330,6 +1371,9 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                                                         expr->data.string_literal.bytes,
                                                         expr->data.string_literal.length);
             fprintf(emitter->output, "    lwz 3, T_str_%lu(2)\n", (unsigned long)str_id);
+            if (expr->resolved_type != NULL && expr->resolved_type->kind == SEM_TYPE_SLICE) {
+                emit_load_immediate(emitter, 4, (int32_t_c89)expr->data.string_literal.length);
+            }
             break;
         }
 
@@ -1470,16 +1514,25 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 bool_c89 is_signed = type_is_signed_int(expr->data.binary.left->resolved_type);
                 switch (op) {
                     case BINARY_ADD:
-                    case BINARY_ADD_WRAP:
                         fprintf(emitter->output, "    add 3, 3, 4\n");
                         break;
+                    case BINARY_ADD_WRAP:
+                        fprintf(emitter->output, "    add 3, 3, 4\n");
+                        emit_mask_narrow_int(emitter, expr->resolved_type);
+                        break;
                     case BINARY_SUBTRACT:
-                    case BINARY_SUBTRACT_WRAP:
                         fprintf(emitter->output, "    subf 3, 4, 3\n");
                         break;
+                    case BINARY_SUBTRACT_WRAP:
+                        fprintf(emitter->output, "    subf 3, 4, 3\n");
+                        emit_mask_narrow_int(emitter, expr->resolved_type);
+                        break;
                     case BINARY_MULTIPLY:
+                        fprintf(emitter->output, "    mullw 3, 3, 4\n");
+                        break;
                     case BINARY_MULTIPLY_WRAP:
                         fprintf(emitter->output, "    mullw 3, 3, 4\n");
+                        emit_mask_narrow_int(emitter, expr->resolved_type);
                         break;
                     case BINARY_DIVIDE: {
                         uint32_t_c89 lbl_div_ok = allocate_label(emitter);
@@ -1730,13 +1783,25 @@ static void emit_active_defers(PowerPcEmitter *emitter,
 
 static void emit_for_statement(PowerPcEmitter *emitter, Statement *stmt) {
     LoopLabels labels;
-    uint32_t_c89 lbl_cond = allocate_label(emitter);
-    uint32_t_c89 lbl_cont = allocate_label(emitter);
-    uint32_t_c89 lbl_break = allocate_label(emitter);
-    int32_t_c89 counter_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_counter_offset;
-    int32_t_c89 limit_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_limit_offset;
-    int32_t_c89 ptr_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_ptr_offset;
+    uint32_t_c89 lbl_cond;
+    uint32_t_c89 lbl_cont;
+    uint32_t_c89 lbl_break;
+    int32_t_c89 counter_off;
+    int32_t_c89 limit_off;
+    int32_t_c89 ptr_off;
     uint32_t_c89 elem_size = 4U;
+
+    if (stmt->data.for_stmt.is_inline && stmt->data.for_stmt.unrolled_block != NULL) {
+        emit_statement(emitter, stmt->data.for_stmt.unrolled_block);
+        return;
+    }
+
+    lbl_cond = allocate_label(emitter);
+    lbl_cont = allocate_label(emitter);
+    lbl_break = allocate_label(emitter);
+    counter_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_counter_offset;
+    limit_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_limit_offset;
+    ptr_off = AIX_LOCAL_BASE_OFFSET + stmt->data.for_stmt.loop_ptr_offset;
 
     labels.label = stmt->data.for_stmt.label;
     labels.is_block = BOOL_FALSE;
@@ -2121,6 +2186,9 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             }
             break;
         }
+
+        case STMT_COMPTIME:
+            break;
 
         case STMT_DEFER:
         case STMT_ERRDEFER: {

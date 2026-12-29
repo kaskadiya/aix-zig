@@ -62,6 +62,7 @@ const char *token_kind_name(TokenKind kind) {
         case TOKEN_FLOAT_LITERAL: return "float literal";
         case TOKEN_CHARACTER_LITERAL: return "character literal";
         case TOKEN_STRING_LITERAL: return "string literal";
+        case TOKEN_MULTILINE_STRING_LINE: return "multiline string line";
         case TOKEN_KEYWORD_ALIGN: return "align";
         case TOKEN_KEYWORD_ALLOWZERO: return "allowzero";
         case TOKEN_KEYWORD_AND: return "and";
@@ -427,6 +428,14 @@ Token lexer_next_token(Lexer *lexer) {
 
     if (ch == '\'') {
         return lex_character(lexer, start, loc);
+    }
+
+    if (ch == '\\' && peek_char(lexer) == '\\') {
+        advance_char(lexer);
+        while (!is_at_end(lexer) && peek_char(lexer) != '\n' && peek_char(lexer) != '\r') {
+            advance_char(lexer);
+        }
+        return make_token(TOKEN_MULTILINE_STRING_LINE, start, lexer->cursor, loc);
     }
 
     switch (ch) {

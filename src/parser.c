@@ -1,5 +1,6 @@
 #include "parser.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -291,15 +292,23 @@ static TypeExpression *parse_struct_type(Parser *parser,
             StructFieldDecl *field;
             Token name_tok = parser->current;
 
-            if (!expect_token(parser, TOKEN_IDENTIFIER, "expected struct field name")) {
-                break;
-            }
-            expect_token(parser, TOKEN_COLON, "expected ':' after struct field name");
-
             field = (StructFieldDecl *)memory_arena_allocate_zeroed(parser->arena, sizeof(StructFieldDecl));
-            field->name = name_tok.lexeme;
             field->location = name_tok.location;
-            field->type_expr = parse_type_expression(parser);
+
+            /* Named field (name: Type) vs tuple field (Type) */
+            if (check_token(parser, TOKEN_IDENTIFIER) && peek_next_token(parser).kind == TOKEN_COLON) {
+                advance_token(parser);
+                advance_token(parser);
+                field->name = name_tok.lexeme;
+                field->type_expr = parse_type_expression(parser);
+            } else {
+                char idx_buf[16];
+                sprintf(idx_buf, "%lu", (unsigned long)type_expr->data.struct_type.field_count);
+                field->name.data = memory_arena_duplicate_string(parser->arena, idx_buf, strlen(idx_buf));
+                field->name.length = strlen(idx_buf);
+                field->type_expr = parse_type_expression(parser);
+                type_expr->data.struct_type.is_tuple = BOOL_TRUE;
+            }
 
             if (field_tail == NULL) {
                 type_expr->data.struct_type.first_field = field;
@@ -538,6 +547,28 @@ static TypeExpression *parse_primary_type_expression(Parser *parser) {
             type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
             type_expr->kind = TYPE_EXPR_SLICE;
             type_expr->location = loc;
+            if (match_token(parser, TOKEN_KEYWORD_CONST)) {
+                type_expr->data.slice.is_const = BOOL_TRUE;
+            }
+            type_expr->data.slice.element_type = parse_type_expression(parser);
+            return type_expr;
+        }
+
+        /* Sentinel-terminated slice: [:0]const u8 */
+        if (match_token(parser, TOKEN_COLON)) {
+            if (check_token(parser, TOKEN_INTEGER_LITERAL) &&
+                string_slice_equals_cstr(parser->current.lexeme, "0")) {
+                advance_token(parser);
+            } else {
+                diagnostic_report_error(parser->diagnostics, parser->current.location,
+                                        "only ':0' sentinel is currently supported");
+                advance_token(parser);
+            }
+            expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ']' in sentinel slice type");
+            type_expr = (TypeExpression *)memory_arena_allocate_zeroed(parser->arena, sizeof(TypeExpression));
+            type_expr->kind = TYPE_EXPR_SLICE;
+            type_expr->location = loc;
+            type_expr->data.slice.has_zero_sentinel = BOOL_TRUE;
             if (match_token(parser, TOKEN_KEYWORD_CONST)) {
                 type_expr->data.slice.is_const = BOOL_TRUE;
             }
@@ -955,6 +986,43 @@ static Expression *parse_primary_expression(Parser *parser) {
         return expr;
     }
 
+    if (check_token(parser, TOKEN_MULTILINE_STRING_LINE)) {
+        char *buf = NULL;
+        size_t cap = 128U;
+        size_t len = 0U;
+        bool_c89 first = BOOL_TRUE;
+
+        buf = (char *)memory_arena_allocate(parser->arena, cap);
+        while (check_token(parser, TOKEN_MULTILINE_STRING_LINE)) {
+            Token ltok = parser->current;
+            size_t line_len = (ltok.lexeme.length >= 2U) ? (ltok.lexeme.length - 2U) : 0U;
+            size_t needed = len + (first ? 0U : 1U) + line_len + 1U;
+            if (needed > cap) {
+                char *nbuf;
+                while (cap < needed) cap *= 2U;
+                nbuf = (char *)memory_arena_allocate(parser->arena, cap);
+                if (len > 0U) memcpy(nbuf, buf, len);
+                buf = nbuf;
+            }
+            if (!first) {
+                buf[len++] = '\n';
+            }
+            if (line_len > 0U) {
+                memcpy(buf + len, ltok.lexeme.data + 2, line_len);
+                len += line_len;
+            }
+            first = BOOL_FALSE;
+            advance_token(parser);
+        }
+        buf[len] = '\0';
+        expr = (Expression *)memory_arena_allocate_zeroed(parser->arena, sizeof(Expression));
+        expr->kind = EXPR_STRING_LITERAL;
+        expr->location = tok.location;
+        expr->data.string_literal.bytes = buf;
+        expr->data.string_literal.length = len;
+        return expr;
+    }
+
     /* Type expression as value (for generic functions returning struct/union/enum) */
     if (check_token(parser, TOKEN_KEYWORD_STRUCT) ||
         check_token(parser, TOKEN_KEYWORD_UNION) ||
@@ -1362,6 +1430,8 @@ static Expression *parse_additive_expression(Parser *parser) {
             left = make_binary_expr(parser, BINARY_ADD, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_PLUS_PERCENT)) {
             left = make_binary_expr(parser, BINARY_ADD_WRAP, left, parse_multiplicative_expression(parser), loc);
+        } else if (match_token(parser, TOKEN_PLUS_PLUS)) {
+            left = make_binary_expr(parser, BINARY_CONCAT, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_MINUS)) {
             left = make_binary_expr(parser, BINARY_SUBTRACT, left, parse_multiplicative_expression(parser), loc);
         } else if (match_token(parser, TOKEN_MINUS_PERCENT)) {
@@ -1722,6 +1792,24 @@ static Statement *parse_statement(Parser *parser) {
 
     if (match_token(parser, TOKEN_KEYWORD_WHILE)) {
         return parse_while_statement(parser, loc, empty_label);
+    }
+
+    if (match_token(parser, TOKEN_KEYWORD_INLINE)) {
+        if (match_token(parser, TOKEN_KEYWORD_FOR)) {
+            stmt = parse_for_statement(parser, loc, empty_label);
+            stmt->data.for_stmt.is_inline = BOOL_TRUE;
+            return stmt;
+        }
+        diagnostic_report_error(parser->diagnostics, parser->current.location,
+                                "expected 'for' after 'inline'");
+    }
+
+    if (match_token(parser, TOKEN_KEYWORD_COMPTIME)) {
+        stmt = (Statement *)memory_arena_allocate_zeroed(parser->arena, sizeof(Statement));
+        stmt->kind = STMT_COMPTIME;
+        stmt->location = loc;
+        stmt->data.defer_stmt.deferred_stmt = parse_statement(parser);
+        return stmt;
     }
 
     if (match_token(parser, TOKEN_KEYWORD_FOR)) {

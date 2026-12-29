@@ -89,6 +89,7 @@ struct TypeExpression {
         } pointer;
         struct {
             bool_c89 is_const;
+            bool_c89 has_zero_sentinel;
             TypeExpression *element_type;
         } slice;
         struct {
@@ -99,6 +100,7 @@ struct TypeExpression {
         struct {
             bool_c89 is_extern;
             bool_c89 is_packed;
+            bool_c89 is_tuple;
             StructFieldDecl *first_field;
             uint32_t_c89 field_count;
             Declaration *first_decl; /* methods and nested decls */
@@ -184,6 +186,7 @@ typedef enum UnaryOperator {
 typedef enum BinaryOperator {
     BINARY_ADD = 0,
     BINARY_ADD_WRAP,
+    BINARY_CONCAT,
     BINARY_SUBTRACT,
     BINARY_SUBTRACT_WRAP,
     BINARY_MULTIPLY,
@@ -377,7 +380,8 @@ typedef enum StatementKind {
     STMT_BREAK,
     STMT_CONTINUE,
     STMT_DEFER,
-    STMT_ERRDEFER
+    STMT_ERRDEFER,
+    STMT_COMPTIME
 } StatementKind;
 
 typedef enum AssignmentOperator {
@@ -442,6 +446,7 @@ struct Statement {
         } while_stmt;
         struct {
             StringSlice label; /* optional outer: for (...) */
+            bool_c89 is_inline;
             bool_c89 is_range;
             Expression *iterable;    /* array/slice, or range start */
             Expression *range_end;   /* non-NULL if is_range */
@@ -457,6 +462,7 @@ struct Statement {
             int32_t_c89 loop_limit_offset;
             int32_t_c89 loop_ptr_offset;
             Statement *body;
+            Statement *unrolled_block; /* populated for inline for */
         } for_stmt;
         struct {
             Expression *value; /* optional */

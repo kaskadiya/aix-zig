@@ -370,6 +370,7 @@ Statement *ast_clone_statement(MemoryArena *arena, const Statement *src) {
             break;
         case STMT_DEFER:
         case STMT_ERRDEFER:
+        case STMT_COMPTIME:
             dst->data.defer_stmt.deferred_stmt = ast_clone_statement(arena, src->data.defer_stmt.deferred_stmt);
             break;
     }
