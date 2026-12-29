@@ -2730,7 +2730,7 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
                 emitter->current_sret_slot_offset >= 0) {
                 Expression *rval = stmt->data.return_stmt.value;
                 int32_t_c89 sret_off = AIX_LOCAL_BASE_OFFSET + emitter->current_sret_slot_offset;
-                if (rval->kind == EXPR_STRUCT_INITIALIZER) {
+                if (rval->kind == EXPR_STRUCT_INITIALIZER || rval->kind == EXPR_CALL) {
                     /* Initialize fields into temporary slot, then copy to *sret_ptr */
                     int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
                     uint32_t_c89 words = (emitter->current_return_type->size_bytes + 3U) / 4U;

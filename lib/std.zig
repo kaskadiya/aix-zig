@@ -11,6 +11,9 @@ pub const sort = @import("std/sort.zig");
 pub const hash = @import("std/hash.zig");
 pub const hash_map = @import("std/hash_map.zig");
 pub const io = @import("std/io.zig");
+pub const time = @import("std/time.zig");
+pub const process = @import("std/process.zig");
+pub const net = @import("std/net.zig");
 
 pub const TestError = error{
     TestUnexpectedResult,
