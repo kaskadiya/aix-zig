@@ -203,6 +203,44 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
+        /* Dead-code elimination: unreachable instruction after unconditional branch or blr */
+        if ((parse_branch_uncond(lines[i].text, &lbl1) ||
+             strcmp(lines[i].text, "    blr") == 0) &&
+            strncmp(lines[i1].text, "    ", 4U) == 0 &&
+            strncmp(lines[i1].text, "    .", 5U) != 0) {
+            lines[i1].deleted = BOOL_TRUE;
+            changed = BOOL_TRUE;
+            continue;
+        }
+
+        /* Fold mr 3, rX; <op> rD, rD, 3 -> <op> rD, rD, rX (and subf rD, 3, rD) */
+        {
+            int dst1, src1;
+            if (parse_mr(lines[i].text, &dst1, &src1) && dst1 == 3 && src1 >= 14) {
+                char opname[16];
+                int rd, ra, rb;
+                char trailing = '\0';
+                if (sscanf(lines[i1].text, "    %15s %d, %d, %d%c", opname, &rd, &ra, &rb, &trailing) == 4 &&
+                    rd >= 14 && rd == ra && rb == 3 &&
+                    (strcmp(opname, "add") == 0 || strcmp(opname, "mullw") == 0 ||
+                     strcmp(opname, "and") == 0 || strcmp(opname, "or") == 0 ||
+                     strcmp(opname, "xor") == 0 || strcmp(opname, "slw") == 0 ||
+                     strcmp(opname, "srw") == 0 || strcmp(opname, "sraw") == 0)) {
+                    sprintf(lines[i1].text, "    %s %d, %d, %d", opname, rd, ra, src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (sscanf(lines[i1].text, "    subf %d, %d, %d%c", &rd, &ra, &rb, &trailing) == 3 &&
+                    rd >= 14 && ra == 3 && rb == rd) {
+                    sprintf(lines[i1].text, "    subf %d, %d, %d", rd, src1, rd);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+        }
+
         /* Redundant round-trip copy: mr rX, 3; mr 3, rX -> mr rX, 3 */
         {
             int dst1, src1, dst2, src2;
@@ -335,7 +373,8 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
                 changed = BOOL_TRUE;
                 continue;
             }
-            /* PowerPC 604e: divwu by power of 2 (20 cycles -> 1 cycle rlwinm) */
+            /* PowerPC 604e: divwu by power of 2 (20 cycles -> 1 cycle rlwinm)
+             * and magic-multiplier mulhwu for d = 3, 5, 10, 100 (20 cycles -> 5 cycles) */
             if (strcmp(lines[i1].text, "    divwu 3, 3, 4") == 0) {
                 int sh = power_of_two_shift(imm);
                 if (imm == 1L) {
@@ -346,6 +385,30 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
                 }
                 if (sh > 0) {
                     sprintf(lines[i].text, "    rlwinm 3, 3, %d, %d, 31", 32 - sh, sh);
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (imm == 3L) {
+                    sprintf(lines[i].text, "    lis 4, -21846\n    ori 4, 4, 43691\n    mulhwu 3, 3, 4\n    rlwinm 3, 3, 31, 1, 31");
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (imm == 5L) {
+                    sprintf(lines[i].text, "    lis 4, -13108\n    ori 4, 4, 52429\n    mulhwu 3, 3, 4\n    rlwinm 3, 3, 30, 2, 31");
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (imm == 10L) {
+                    sprintf(lines[i].text, "    lis 4, -13108\n    ori 4, 4, 52429\n    mulhwu 3, 3, 4\n    rlwinm 3, 3, 29, 3, 31");
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (imm == 100L) {
+                    sprintf(lines[i].text, "    lis 4, -23593\n    ori 4, 4, 2622\n    mulhwu 3, 3, 4\n    rlwinm 3, 3, 26, 6, 31");
                     lines[i1].deleted = BOOL_TRUE;
                     changed = BOOL_TRUE;
                     continue;

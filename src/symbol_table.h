@@ -31,9 +31,12 @@ struct SymbolEntry {
     /* Optional constant value for compile-time integer constants */
     bool_c89 has_const_int_value;
     int32_t_c89 const_int_value;
-    /* PowerPC 604e register allocation metadata (0 = stack, 20..30 = callee-saved GPR) */
+    /* PowerPC 604e register allocation metadata:
+     * allocated_reg: 0 = stack, 14..30 = callee-saved GPR
+     * allocated_fpr: 0 = stack, 14..23 = callee-saved FPR (f32/f64) */
     bool_c89 is_address_taken;
     int32_t_c89 allocated_reg;
+    int32_t_c89 allocated_fpr;
     /* Template or function AST declaration */
     Declaration *generic_decl;
     LexicalScope *defining_scope;
