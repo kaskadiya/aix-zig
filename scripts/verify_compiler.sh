@@ -117,6 +117,7 @@ run_exit_test "known_issues_fixes" "tests/test_known_issues_fixes.zig" 98
 run_exit_test "f16_half_precision_floats" "tests/test_f16_floats.zig" 44
 run_exit_test "f80_f128_extended_floats" "tests/test_f80_f128_floats.zig" 72
 run_exit_test "comptime_pointers_and_aggregates" "tests/test_comptime_aggregates.zig" 84
+run_exit_test "issue1_regression_debug" "tests/test_issue1_fixes.zig" 91
 run_unit_test "std_unit_tests" "tests/test_unit_blocks.zig"
 run_unit_test "std_fmt_heap_posix_tests" "tests/test_std_fmt_heap_posix.zig"
 run_unit_test "std_mem_arraylist_fs_tests" "tests/test_std_mem_arraylist_fs.zig"
@@ -270,6 +271,23 @@ if "$COMPILER" build test --build-file tests/build_sample/build.zig --prefix "$B
     PASS_COUNT=`expr "$PASS_COUNT" + 1`
 else
     echo "FAIL: build_system_test"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+if "$COMPILER" build-exe -OReleaseSmall -o "$OUT_DIR/issue1_release_small" tests/test_issue1_fixes.zig; then
+    set +e
+    "$OUT_DIR/issue1_release_small"
+    iss_rc=$?
+    set -e
+    if [ "$iss_rc" -eq 91 ]; then
+        echo "PASS: issue1_regression_release_small (exit 91)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: issue1_regression_release_small (expected 91, got $iss_rc)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+else
+    echo "FAIL: issue1_regression_release_small (build failed)"
     FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
 fi
 

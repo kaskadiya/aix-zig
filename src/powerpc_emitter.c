@@ -25,6 +25,10 @@ static void emit_expression_as_type(PowerPcEmitter *emitter,
                                     Expression *expr,
                                     const SemanticType *target_type);
 static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr);
+static void emit_initializer_into_addr(PowerPcEmitter *emitter,
+                                       Expression *init_expr,
+                                       int32_t_c89 local_frame_offset,
+                                       SemanticType *target_type);
 static void emit_statement(PowerPcEmitter *emitter, Statement *stmt);
 static void emit_active_defers(PowerPcEmitter *emitter,
                                DeferEntry *stop_at,
@@ -470,11 +474,76 @@ static void emit_store_to_addr_reg(PowerPcEmitter *emitter,
     }
 }
 
+static void emit_load_frame_addr(PowerPcEmitter *emitter, int dst_reg, int32_t_c89 offset) {
+    if (offset >= -32768 && offset <= 32767) {
+        fprintf(emitter->output, "    addi %d, 31, %ld\n", dst_reg, (long)offset);
+    } else {
+        emit_load_immediate(emitter, dst_reg, offset);
+        fprintf(emitter->output, "    add %d, 31, %d\n", dst_reg, dst_reg);
+    }
+}
+
+static void emit_zero_bytes(PowerPcEmitter *emitter, int addr_reg, uint32_t_c89 byte_count) {
+    uint32_t_c89 offset = 0U;
+    if (byte_count == 0U) {
+        return;
+    }
+    if (byte_count > 32U) {
+        uint32_t_c89 words = byte_count / 4U;
+        uint32_t_c89 rem = byte_count % 4U;
+        uint32_t_c89 lbl_loop = allocate_label(emitter);
+        if (addr_reg != 11) {
+            fprintf(emitter->output, "    mr 11, %d\n", addr_reg);
+        }
+        emit_load_immediate(emitter, 12, (int32_t_c89)words);
+        fprintf(emitter->output, "    mtctr 12\n");
+        fprintf(emitter->output, "    li 0, 0\n");
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_loop);
+        fprintf(emitter->output, "    stw 0, 0(11)\n");
+        fprintf(emitter->output, "    addi 11, 11, 4\n");
+        fprintf(emitter->output, "    bdnz L_%lu\n", (unsigned long)lbl_loop);
+        for (offset = 0U; offset < rem; offset += 1U) {
+            fprintf(emitter->output, "    stb 0, %lu(11)\n", (unsigned long)offset);
+        }
+        return;
+    }
+    fprintf(emitter->output, "    li 0, 0\n");
+    while (offset + 4U <= byte_count) {
+        fprintf(emitter->output, "    stw 0, %lu(%d)\n", (unsigned long)offset, addr_reg);
+        offset += 4U;
+    }
+    while (offset < byte_count) {
+        fprintf(emitter->output, "    stb 0, %lu(%d)\n", (unsigned long)offset, addr_reg);
+        offset += 1U;
+    }
+}
+
 static void emit_copy_bytes(PowerPcEmitter *emitter,
                             int dst_addr_reg,
                             int src_addr_reg,
                             uint32_t_c89 byte_count) {
     uint32_t_c89 offset = 0U;
+
+    if (byte_count > 64U) {
+        uint32_t_c89 words = byte_count / 4U;
+        uint32_t_c89 rem = byte_count % 4U;
+        uint32_t_c89 lbl_loop = allocate_label(emitter);
+        fprintf(emitter->output, "    mr 11, %d\n", dst_addr_reg);
+        fprintf(emitter->output, "    mr 12, %d\n", src_addr_reg);
+        emit_load_immediate(emitter, 5, (int32_t_c89)words);
+        fprintf(emitter->output, "    mtctr 5\n");
+        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_loop);
+        fprintf(emitter->output, "    lwz 5, 0(12)\n");
+        fprintf(emitter->output, "    stw 5, 0(11)\n");
+        fprintf(emitter->output, "    addi 12, 12, 4\n");
+        fprintf(emitter->output, "    addi 11, 11, 4\n");
+        fprintf(emitter->output, "    bdnz L_%lu\n", (unsigned long)lbl_loop);
+        for (offset = 0U; offset < rem; offset += 1U) {
+            fprintf(emitter->output, "    lbz 5, %lu(12)\n", (unsigned long)offset);
+            fprintf(emitter->output, "    stb 5, %lu(11)\n", (unsigned long)offset);
+        }
+        return;
+    }
 
     while (offset + 4U <= byte_count) {
         fprintf(emitter->output, "    lwz 5, %lu(%d)\n", (unsigned long)offset, src_addr_reg);
@@ -610,6 +679,24 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
             break;
         }
 
+        case EXPR_CALL:
+        case EXPR_STRUCT_INITIALIZER:
+        case EXPR_ARRAY_INITIALIZER:
+        case EXPR_BUILTIN_CALL: {
+            if (expr->resolved_type != NULL && expr->resolved_type->size_bytes > 0U) {
+                int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+                uint32_t_c89 words = (expr->resolved_type->size_bytes + 3U) / 4U;
+                emitter->temp_depth += (int32_t_c89)words;
+                emit_initializer_into_addr(emitter, expr, tmp_off, expr->resolved_type);
+                emit_load_frame_addr(emitter, 3, tmp_off);
+                break;
+            }
+            diagnostic_report_error(emitter->diagnostics, expr->location,
+                                    "expression is not addressable");
+            emit_load_immediate(emitter, 3, 0);
+            break;
+        }
+
         default:
             diagnostic_report_error(emitter->diagnostics, expr->location,
                                     "expression is not addressable");
@@ -637,6 +724,8 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         SemanticStructField *fields = (target_type->kind == SEM_TYPE_STRUCT)
                                           ? target_type->data.struct_type.first_field
                                           : target_type->data.union_type.first_field;
+        emit_load_frame_addr(emitter, 11, local_frame_offset);
+        emit_zero_bytes(emitter, 11, target_type->size_bytes);
         for (finit = init_expr->data.struct_init.first_field; finit != NULL; finit = finit->next) {
             SemanticStructField *sfield;
             for (sfield = fields; sfield != NULL; sfield = sfield->next) {
@@ -669,11 +758,32 @@ static void emit_initializer_into_addr(PowerPcEmitter *emitter,
         (target_type->kind == SEM_TYPE_ARRAY || target_type->kind == SEM_TYPE_VECTOR) &&
         init_expr->data.builtin_call.first_arg != NULL) {
         SemanticType *elem_type = target_type->data.array.element_type;
+        uint32_t_c89 len = target_type->data.array.length;
         uint32_t_c89 idx;
+        bool_c89 can_loop = (len > 8U &&
+                             !type_is_f16(elem_type) && !type_is_f80(elem_type) && !type_is_f128(elem_type) &&
+                             !type_is_two_word(elem_type) && !type_is_three_word(elem_type) &&
+                             !type_is_128_int(elem_type) &&
+                             elem_type->kind != SEM_TYPE_STRUCT &&
+                             elem_type->kind != SEM_TYPE_UNION &&
+                             elem_type->kind != SEM_TYPE_ARRAY &&
+                             elem_type->kind != SEM_TYPE_VECTOR) ? BOOL_TRUE : BOOL_FALSE;
+
         emit_expression_as_type(emitter, init_expr->data.builtin_call.first_arg->expression, elem_type);
-        for (idx = 0U; idx < target_type->data.array.length; idx += 1U) {
-            int32_t_c89 eoff = local_frame_offset + (int32_t_c89)(idx * elem_type->size_bytes);
-            emit_store_to_addr_reg(emitter, 3, 31, eoff, elem_type);
+        if (can_loop) {
+            uint32_t_c89 lbl_splat = allocate_label(emitter);
+            emit_load_frame_addr(emitter, 11, local_frame_offset);
+            emit_load_immediate(emitter, 12, (int32_t_c89)len);
+            fprintf(emitter->output, "    mtctr 12\n");
+            fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_splat);
+            emit_store_to_addr_reg(emitter, 3, 11, 0, elem_type);
+            fprintf(emitter->output, "    addi 11, 11, %lu\n", (unsigned long)elem_type->size_bytes);
+            fprintf(emitter->output, "    bdnz L_%lu\n", (unsigned long)lbl_splat);
+        } else {
+            for (idx = 0U; idx < len; idx += 1U) {
+                int32_t_c89 eoff = local_frame_offset + (int32_t_c89)(idx * elem_type->size_bytes);
+                emit_store_to_addr_reg(emitter, 3, 31, eoff, elem_type);
+            }
         }
         return;
     }
@@ -2592,9 +2702,19 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             break;
 
         case EXPR_STRUCT_INITIALIZER:
-        case EXPR_ARRAY_INITIALIZER:
-            emit_load_immediate(emitter, 3, 0);
+        case EXPR_ARRAY_INITIALIZER: {
+            if (expr->resolved_type != NULL && expr->resolved_type->size_bytes > 0U &&
+                expr->resolved_type->size_bytes <= 4U) {
+                int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+                emitter->temp_depth += 1;
+                emit_initializer_into_addr(emitter, expr, tmp_off, expr->resolved_type);
+                emit_fp_load_word(emitter, 3, tmp_off);
+                emitter->temp_depth -= 1;
+            } else {
+                emit_load_immediate(emitter, 3, 0);
+            }
             break;
+        }
     }
 }
 
@@ -2721,9 +2841,12 @@ static void emit_for_statement(PowerPcEmitter *emitter, Statement *stmt) {
 }
 
 static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
+    int32_t_c89 saved_temp_depth;
+
     if (stmt == NULL) {
         return;
     }
+    saved_temp_depth = emitter->temp_depth;
 
     switch (stmt->kind) {
         case STMT_BLOCK: {
@@ -2785,12 +2908,27 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
                 (target_type->kind == SEM_TYPE_STRUCT ||
                  target_type->kind == SEM_TYPE_UNION ||
                  target_type->kind == SEM_TYPE_ARRAY)) {
-                emit_lvalue_address(emitter, stmt->data.assignment.target);
-                emit_push_r3(emitter);
-                emit_lvalue_address(emitter, stmt->data.assignment.value);
-                fprintf(emitter->output, "    mr 4, 3\n");
-                emit_pop_into(emitter, 3);
-                emit_copy_bytes(emitter, 3, 4, target_type->size_bytes);
+                Expression *rhs_expr = stmt->data.assignment.value;
+                if (rhs_expr->kind == EXPR_STRUCT_INITIALIZER ||
+                    rhs_expr->kind == EXPR_ARRAY_INITIALIZER ||
+                    rhs_expr->kind == EXPR_CALL ||
+                    rhs_expr->kind == EXPR_BUILTIN_CALL) {
+                    int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+                    uint32_t_c89 words = (target_type->size_bytes + 3U) / 4U;
+                    emitter->temp_depth += (int32_t_c89)words;
+                    emit_initializer_into_addr(emitter, rhs_expr, tmp_off, target_type);
+                    emit_lvalue_address(emitter, stmt->data.assignment.target);
+                    emit_load_frame_addr(emitter, 4, tmp_off);
+                    emit_copy_bytes(emitter, 3, 4, target_type->size_bytes);
+                    emitter->temp_depth -= (int32_t_c89)words;
+                } else {
+                    emit_lvalue_address(emitter, stmt->data.assignment.target);
+                    emit_push_r3(emitter);
+                    emit_lvalue_address(emitter, rhs_expr);
+                    fprintf(emitter->output, "    mr 4, 3\n");
+                    emit_pop_into(emitter, 3);
+                    emit_copy_bytes(emitter, 3, 4, target_type->size_bytes);
+                }
                 break;
             }
 
@@ -2970,14 +3108,68 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
                 emitter->current_sret_slot_offset >= 0) {
                 Expression *rval = stmt->data.return_stmt.value;
                 int32_t_c89 sret_off = AIX_LOCAL_BASE_OFFSET + emitter->current_sret_slot_offset;
-                if (rval->kind == EXPR_STRUCT_INITIALIZER || rval->kind == EXPR_CALL) {
+                if (rval->kind == EXPR_STRUCT_INITIALIZER &&
+                    (emitter->current_return_type->kind == SEM_TYPE_STRUCT ||
+                     emitter->current_return_type->kind == SEM_TYPE_UNION)) {
+                    /* Populate *sret_ptr directly (safe for arbitrarily large structs) */
+                    FieldInitializer *finit;
+                    SemanticStructField *fields = (emitter->current_return_type->kind == SEM_TYPE_STRUCT)
+                                                      ? emitter->current_return_type->data.struct_type.first_field
+                                                      : emitter->current_return_type->data.union_type.first_field;
+                    emit_fp_load_word(emitter, 11, sret_off);
+                    emit_zero_bytes(emitter, 11, emitter->current_return_type->size_bytes);
+                    for (finit = rval->data.struct_init.first_field; finit != NULL; finit = finit->next) {
+                        SemanticStructField *sfield;
+                        for (sfield = fields; sfield != NULL; sfield = sfield->next) {
+                            if (string_slice_equals(sfield->name, finit->field_name)) {
+                                int32_t_c89 foff = (int32_t_c89)sfield->byte_offset;
+                                if (emitter->current_return_type->kind == SEM_TYPE_UNION &&
+                                    emitter->current_return_type->data.union_type.is_tagged) {
+                                    emit_fp_load_word(emitter, 11, sret_off);
+                                    emit_load_immediate(emitter, 3, sfield->tag_value);
+                                    fprintf(emitter->output, "    stw 3, 0(11)\n");
+                                }
+                                if (sfield->field_type->kind == SEM_TYPE_VOID) {
+                                    /* void union payload */
+                                } else if (sfield->field_type->kind == SEM_TYPE_STRUCT ||
+                                           sfield->field_type->kind == SEM_TYPE_UNION ||
+                                           sfield->field_type->kind == SEM_TYPE_ARRAY) {
+                                    int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
+                                    uint32_t_c89 words = (sfield->field_type->size_bytes + 3U) / 4U;
+                                    emitter->temp_depth += (int32_t_c89)words;
+                                    emit_initializer_into_addr(emitter, finit->value, tmp_off, sfield->field_type);
+                                    emit_fp_load_word(emitter, 3, sret_off);
+                                    if (foff != 0) {
+                                        if (foff >= -32768 && foff <= 32767) {
+                                            fprintf(emitter->output, "    addi 3, 3, %ld\n", (long)foff);
+                                        } else {
+                                            emit_load_immediate(emitter, 12, foff);
+                                            fprintf(emitter->output, "    add 3, 3, 12\n");
+                                        }
+                                    }
+                                    emit_load_frame_addr(emitter, 4, tmp_off);
+                                    emit_copy_bytes(emitter, 3, 4, sfield->field_type->size_bytes);
+                                    emitter->temp_depth -= (int32_t_c89)words;
+                                } else {
+                                    emit_expression_as_type(emitter, finit->value, sfield->field_type);
+                                    emit_fp_load_word(emitter, 11, sret_off);
+                                    emit_store_to_addr_reg(emitter, 3, 11, foff, sfield->field_type);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else if (rval->kind == EXPR_STRUCT_INITIALIZER ||
+                           rval->kind == EXPR_ARRAY_INITIALIZER ||
+                           rval->kind == EXPR_CALL ||
+                           rval->kind == EXPR_BUILTIN_CALL) {
                     /* Initialize fields into temporary slot, then copy to *sret_ptr */
                     int32_t_c89 tmp_off = emitter->temp_base_offset + emitter->temp_depth * 4;
                     uint32_t_c89 words = (emitter->current_return_type->size_bytes + 3U) / 4U;
                     emitter->temp_depth += (int32_t_c89)words;
                     emit_initializer_into_addr(emitter, rval, tmp_off, emitter->current_return_type);
-                    fprintf(emitter->output, "    lwz 3, %ld(31)\n", (long)sret_off);
-                    fprintf(emitter->output, "    addi 4, 31, %ld\n", (long)tmp_off);
+                    emit_fp_load_word(emitter, 3, sret_off);
+                    emit_load_frame_addr(emitter, 4, tmp_off);
                     emit_copy_bytes(emitter, 3, 4, emitter->current_return_type->size_bytes);
                     emitter->temp_depth -= (int32_t_c89)words;
                 } else {
@@ -3072,6 +3264,7 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             break;
         }
     }
+    emitter->temp_depth = saved_temp_depth;
 }
 
 /* --------------------------------------------------------------------------
@@ -3091,12 +3284,15 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     export_symbol = (decl->linkage == LINKAGE_EXPORT) ||
                     (decl->is_public && string_slice_equals_cstr(ename, "main"));
 
+    emitter->current_return_type = decl->resolved_symbol->type->data.function.return_type;
     total_frame = AIX_LOCAL_BASE_OFFSET +
                   decl->data.function.local_frame_bytes +
-                  TEMP_STACK_BYTES + 16;
+                  TEMP_STACK_BYTES +
+                  (type_uses_sret(emitter->current_return_type)
+                       ? (int32_t_c89)emitter->current_return_type->size_bytes
+                       : 0) + 16;
     total_frame = (total_frame + 15) & ~15;
 
-    emitter->current_return_type = decl->resolved_symbol->type->data.function.return_type;
     emitter->current_sret_slot_offset = decl->data.function.sret_slot_offset;
     emitter->pending_call_sret_frame_offset = -1;
     emitter->frame_size = total_frame;
@@ -3240,12 +3436,250 @@ void powerpc_emitter_initialize(PowerPcEmitter *emitter,
     emitter->diagnostics = diagnostics;
 }
 
+static void mark_decl_reachable_by_symbol(TranslationUnit *unit, SymbolEntry *sym, bool_c89 *out_added) {
+    Declaration *d;
+    if (sym == NULL || sym->kind != SYMBOL_FUNCTION) {
+        return;
+    }
+    for (d = unit->first_decl; d != NULL; d = d->next) {
+        if (d->kind == DECL_FUNCTION && !d->is_reachable &&
+            (d->resolved_symbol == sym ||
+             (sym->emitted_name.length > 0U && string_slice_equals(d->emitted_name, sym->emitted_name)))) {
+            d->is_reachable = BOOL_TRUE;
+            *out_added = BOOL_TRUE;
+        }
+    }
+}
+
+static void mark_reachable_in_stmt(TranslationUnit *unit, Statement *stmt, bool_c89 *out_added);
+
+static void mark_reachable_in_expr(TranslationUnit *unit, Expression *expr, bool_c89 *out_added) {
+    if (expr == NULL) {
+        return;
+    }
+    switch (expr->kind) {
+        case EXPR_IDENTIFIER:
+            mark_decl_reachable_by_symbol(unit, expr->data.identifier.resolved_symbol, out_added);
+            break;
+        case EXPR_UNARY:
+        case EXPR_COMPTIME:
+            mark_reachable_in_expr(unit, expr->data.unary.operand, out_added);
+            break;
+        case EXPR_BINARY:
+            mark_reachable_in_expr(unit, expr->data.binary.left, out_added);
+            mark_reachable_in_expr(unit, expr->data.binary.right, out_added);
+            break;
+        case EXPR_CALL: {
+            ExpressionListItem *arg;
+            mark_decl_reachable_by_symbol(unit, expr->data.call.resolved_method, out_added);
+            mark_reachable_in_expr(unit, expr->data.call.callee, out_added);
+            mark_reachable_in_expr(unit, expr->data.call.method_receiver, out_added);
+            for (arg = expr->data.call.first_arg; arg != NULL; arg = arg->next) {
+                mark_reachable_in_expr(unit, arg->expression, out_added);
+            }
+            break;
+        }
+        case EXPR_BUILTIN_CALL: {
+            ExpressionListItem *arg;
+            for (arg = expr->data.builtin_call.first_arg; arg != NULL; arg = arg->next) {
+                mark_reachable_in_expr(unit, arg->expression, out_added);
+            }
+            break;
+        }
+        case EXPR_INDEX:
+            mark_reachable_in_expr(unit, expr->data.index_access.base, out_added);
+            mark_reachable_in_expr(unit, expr->data.index_access.index, out_added);
+            break;
+        case EXPR_SLICE:
+            mark_reachable_in_expr(unit, expr->data.slice_expr.base, out_added);
+            mark_reachable_in_expr(unit, expr->data.slice_expr.start_expr, out_added);
+            mark_reachable_in_expr(unit, expr->data.slice_expr.end_expr, out_added);
+            break;
+        case EXPR_FIELD_ACCESS:
+            mark_decl_reachable_by_symbol(unit, expr->data.field_access.resolved_method, out_added);
+            mark_reachable_in_expr(unit, expr->data.field_access.base, out_added);
+            break;
+        case EXPR_DEREFERENCE:
+            mark_reachable_in_expr(unit, expr->data.dereference.operand, out_added);
+            break;
+        case EXPR_UNWRAP_OPTIONAL:
+            mark_reachable_in_expr(unit, expr->data.unwrap_optional.operand, out_added);
+            break;
+        case EXPR_ORELSE:
+            mark_reachable_in_expr(unit, expr->data.orelse_expr.left, out_added);
+            mark_reachable_in_expr(unit, expr->data.orelse_expr.right, out_added);
+            mark_reachable_in_stmt(unit, expr->data.orelse_expr.fallback_stmt, out_added);
+            break;
+        case EXPR_TRY:
+            mark_reachable_in_expr(unit, expr->data.try_expr.operand, out_added);
+            break;
+        case EXPR_CATCH:
+            mark_reachable_in_expr(unit, expr->data.catch_expr.left, out_added);
+            mark_reachable_in_expr(unit, expr->data.catch_expr.fallback_expr, out_added);
+            mark_reachable_in_stmt(unit, expr->data.catch_expr.fallback_stmt, out_added);
+            break;
+        case EXPR_IF:
+            mark_reachable_in_expr(unit, expr->data.if_expr.condition, out_added);
+            mark_reachable_in_expr(unit, expr->data.if_expr.then_expr, out_added);
+            mark_reachable_in_expr(unit, expr->data.if_expr.else_expr, out_added);
+            break;
+        case EXPR_SWITCH: {
+            SwitchProng *p;
+            mark_reachable_in_expr(unit, expr->data.switch_expr.subject, out_added);
+            for (p = expr->data.switch_expr.first_prong; p != NULL; p = p->next) {
+                SwitchCaseItem *c;
+                for (c = p->first_case; c != NULL; c = c->next) {
+                    mark_reachable_in_expr(unit, c->low_expr, out_added);
+                    mark_reachable_in_expr(unit, c->high_expr, out_added);
+                }
+                mark_reachable_in_expr(unit, p->result_expr, out_added);
+                mark_reachable_in_stmt(unit, p->result_stmt, out_added);
+            }
+            break;
+        }
+        case EXPR_LABELED_BLOCK:
+            mark_reachable_in_stmt(unit, expr->data.labeled_block.body, out_added);
+            break;
+        case EXPR_STRUCT_INITIALIZER: {
+            FieldInitializer *fi;
+            for (fi = expr->data.struct_init.first_field; fi != NULL; fi = fi->next) {
+                mark_reachable_in_expr(unit, fi->value, out_added);
+            }
+            break;
+        }
+        case EXPR_ARRAY_INITIALIZER: {
+            ExpressionListItem *item;
+            for (item = expr->data.array_init.first_elem; item != NULL; item = item->next) {
+                mark_reachable_in_expr(unit, item->expression, out_added);
+            }
+            break;
+        }
+        case EXPR_INLINE_ASM: {
+            AsmOperand *op;
+            for (op = expr->data.inline_asm.first_input; op != NULL; op = op->next) {
+                mark_reachable_in_expr(unit, op->operand_expr, out_added);
+            }
+            for (op = expr->data.inline_asm.first_output; op != NULL; op = op->next) {
+                mark_reachable_in_expr(unit, op->operand_expr, out_added);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static void mark_reachable_in_stmt(TranslationUnit *unit, Statement *stmt, bool_c89 *out_added) {
+    if (stmt == NULL) {
+        return;
+    }
+    switch (stmt->kind) {
+        case STMT_BLOCK: {
+            Statement *s;
+            for (s = stmt->data.block.first_stmt; s != NULL; s = s->next) {
+                mark_reachable_in_stmt(unit, s, out_added);
+            }
+            break;
+        }
+        case STMT_VARIABLE_DECL:
+            mark_reachable_in_expr(unit, stmt->data.var_decl.initializer, out_added);
+            break;
+        case STMT_ASSIGNMENT:
+            mark_reachable_in_expr(unit, stmt->data.assignment.target, out_added);
+            mark_reachable_in_expr(unit, stmt->data.assignment.value, out_added);
+            break;
+        case STMT_EXPRESSION:
+            mark_reachable_in_expr(unit, stmt->data.expr_stmt.expression, out_added);
+            break;
+        case STMT_IF:
+            mark_reachable_in_expr(unit, stmt->data.if_stmt.condition, out_added);
+            mark_reachable_in_stmt(unit, stmt->data.if_stmt.then_branch, out_added);
+            mark_reachable_in_stmt(unit, stmt->data.if_stmt.else_branch, out_added);
+            break;
+        case STMT_WHILE:
+            if (stmt->data.while_stmt.unrolled_block != NULL) {
+                mark_reachable_in_stmt(unit, stmt->data.while_stmt.unrolled_block, out_added);
+            } else {
+                mark_reachable_in_expr(unit, stmt->data.while_stmt.condition, out_added);
+                mark_reachable_in_stmt(unit, stmt->data.while_stmt.continue_stmt, out_added);
+                mark_reachable_in_stmt(unit, stmt->data.while_stmt.body, out_added);
+            }
+            break;
+        case STMT_FOR:
+            if (stmt->data.for_stmt.unrolled_block != NULL) {
+                mark_reachable_in_stmt(unit, stmt->data.for_stmt.unrolled_block, out_added);
+            } else {
+                mark_reachable_in_expr(unit, stmt->data.for_stmt.iterable, out_added);
+                mark_reachable_in_expr(unit, stmt->data.for_stmt.range_end, out_added);
+                mark_reachable_in_expr(unit, stmt->data.for_stmt.index_start, out_added);
+                mark_reachable_in_stmt(unit, stmt->data.for_stmt.body, out_added);
+            }
+            break;
+        case STMT_RETURN:
+            mark_reachable_in_expr(unit, stmt->data.return_stmt.value, out_added);
+            break;
+        case STMT_BREAK:
+            mark_reachable_in_expr(unit, stmt->data.break_stmt.value, out_added);
+            break;
+        case STMT_DEFER:
+        case STMT_ERRDEFER:
+            mark_reachable_in_stmt(unit, stmt->data.defer_stmt.deferred_stmt, out_added);
+            break;
+        default:
+            break;
+    }
+}
+
+static void compute_reachable_declarations(TranslationUnit *unit, bool_c89 emit_test_runner) {
+    Declaration *decl;
+    bool_c89 has_entry_root = BOOL_FALSE;
+    bool_c89 changed = BOOL_TRUE;
+
+    for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+        decl->is_reachable = BOOL_FALSE;
+        if (decl->kind == DECL_FUNCTION && decl->linkage == LINKAGE_EXPORT) {
+            decl->is_reachable = BOOL_TRUE;
+            has_entry_root = BOOL_TRUE;
+        } else if (!emit_test_runner && decl->kind == DECL_FUNCTION &&
+                   string_slice_equals_cstr(decl->emitted_name, "main")) {
+            decl->is_reachable = BOOL_TRUE;
+            has_entry_root = BOOL_TRUE;
+        } else if (emit_test_runner && decl->kind == DECL_TEST) {
+            decl->is_reachable = BOOL_TRUE;
+            has_entry_root = BOOL_TRUE;
+        }
+    }
+
+    if (!has_entry_root) {
+        for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+            if (decl->kind == DECL_FUNCTION) {
+                decl->is_reachable = BOOL_TRUE;
+            }
+        }
+        return;
+    }
+
+    while (changed) {
+        changed = BOOL_FALSE;
+        for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+            if (decl->is_reachable &&
+                (decl->kind == DECL_FUNCTION || decl->kind == DECL_TEST) &&
+                !decl->data.function.has_comptime_params &&
+                decl->data.function.body != NULL) {
+                mark_reachable_in_stmt(unit, decl->data.function.body, &changed);
+            }
+        }
+    }
+}
+
 void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
                                TranslationUnit *unit) {
     Declaration *decl;
     StringPoolEntry *str_entry;
     FloatPoolEntry *flt_entry;
     FunctionTocEntry *fn_toc;
+
+    compute_reachable_declarations(unit, emitter->emit_test_runner);
 
     fprintf(emitter->output, "    .file \"%s\"\n",
             unit->file_path != NULL ? unit->file_path : "input.zig");
@@ -3261,6 +3695,7 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
 
     for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
         if ((decl->kind == DECL_FUNCTION || (emitter->emit_test_runner && decl->kind == DECL_TEST)) &&
+            decl->is_reachable &&
             !decl->data.function.has_comptime_params &&
             decl->data.function.body != NULL) {
             if (emitter->emit_test_runner && decl->kind == DECL_FUNCTION &&
@@ -3756,6 +4191,40 @@ void powerpc_emitter_emit_unit(PowerPcEmitter *emitter,
                     fprintf(emitter->output, "    .long 0x%08lx, 0x%08lx\n",
                             (unsigned long)hi_w, (unsigned long)lo_w);
                 }
+                continue;
+            }
+            if (decl->resolved_symbol->type->kind == SEM_TYPE_SLICE &&
+                decl->data.variable.initializer != NULL &&
+                decl->data.variable.initializer->kind == EXPR_STRING_LITERAL) {
+                uint32_t_c89 sid = intern_string_literal(emitter,
+                                                         decl->data.variable.initializer->data.string_literal.bytes,
+                                                         decl->data.variable.initializer->data.string_literal.length);
+                fprintf(emitter->output, "    .align 2\n");
+                if (decl->linkage == LINKAGE_EXPORT) {
+                    fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
+                    fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
+                } else {
+                    fprintf(emitter->output, "g_%.*s:\n", (int)ename.length, ename.data);
+                }
+                fprintf(emitter->output, "    .long L_str_%lu, %lu\n",
+                        (unsigned long)sid,
+                        (unsigned long)decl->data.variable.initializer->data.string_literal.length);
+                continue;
+            }
+            if (decl->resolved_symbol->type->kind == SEM_TYPE_POINTER &&
+                decl->data.variable.initializer != NULL &&
+                decl->data.variable.initializer->kind == EXPR_STRING_LITERAL) {
+                uint32_t_c89 sid = intern_string_literal(emitter,
+                                                         decl->data.variable.initializer->data.string_literal.bytes,
+                                                         decl->data.variable.initializer->data.string_literal.length);
+                fprintf(emitter->output, "    .align 2\n");
+                if (decl->linkage == LINKAGE_EXPORT) {
+                    fprintf(emitter->output, "    .globl %.*s\n", (int)ename.length, ename.data);
+                    fprintf(emitter->output, "%.*s:\n", (int)ename.length, ename.data);
+                } else {
+                    fprintf(emitter->output, "g_%.*s:\n", (int)ename.length, ename.data);
+                }
+                fprintf(emitter->output, "    .long L_str_%lu\n", (unsigned long)sid);
                 continue;
             }
             if (decl->linkage == LINKAGE_EXPORT) {

@@ -49,7 +49,7 @@ Common options:
 
 ## Verification
 
-Run the 58-test suite natively on AIX 4.3:
+Run the 60-test suite natively on AIX 4.3:
 
 ```sh
 sh scripts/verify_compiler.sh

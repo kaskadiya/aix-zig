@@ -203,13 +203,11 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
-        /* Store followed immediately by identical load of same register & slot */
+        /* Store followed immediately by identical load of same register & slot:
+         * keep the store (slot may be read again later) and drop the redundant load. */
         if (parse_stw_r3_fp(lines[i].text, &off1) &&
             parse_lwz_r3_fp(lines[i1].text, &off2) &&
             off1 == off2) {
-            if (off1 >= temp_base) {
-                lines[i].deleted = BOOL_TRUE;
-            }
             lines[i1].deleted = BOOL_TRUE;
             changed = BOOL_TRUE;
             continue;

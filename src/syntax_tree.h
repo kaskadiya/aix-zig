@@ -561,6 +561,7 @@ typedef enum DeclarationKind {
 struct Declaration {
     DeclarationKind kind;
     bool_c89 is_public;
+    bool_c89 is_reachable;
     LinkageKind linkage;
     StringSlice name;
     StringSlice emitted_name; /* mangled name for methods/imports/generics */
@@ -574,6 +575,7 @@ struct Declaration {
             bool_c89 has_comptime_params;
             bool_c89 body_analyzed;
             TypeExpression *return_type;
+            SemanticType *owner_container_type;
             Statement *body; /* NULL for extern fn */
             int32_t_c89 local_frame_bytes;
             int32_t_c89 sret_slot_offset;

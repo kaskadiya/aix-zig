@@ -11,6 +11,7 @@
  * Forward declarations
  * -------------------------------------------------------------------------- */
 
+static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice name);
 static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
                                              TypeExpression *type_expr);
 static SemanticType *analyze_expression(SemanticAnalyzer *analyzer,
@@ -247,6 +248,16 @@ static SymbolEntry *lookup_symbol(SemanticAnalyzer *analyzer, StringSlice name) 
         SymbolEntry *found = lookup_symbol_in_scope(scope, name);
         if (found != NULL) {
             return found;
+        }
+    }
+    if (analyzer->current_container_type != NULL &&
+        analyzer->current_container_type->kind == SEM_TYPE_STRUCT) {
+        SemanticMethodEntry *mentry;
+        for (mentry = analyzer->current_container_type->data.struct_type.first_method;
+             mentry != NULL; mentry = mentry->next) {
+            if (string_slice_equals(mentry->name, name)) {
+                return mentry->function_symbol;
+            }
         }
     }
     return NULL;
@@ -1071,6 +1082,20 @@ static bool_c89 evaluate_constant_int(SemanticAnalyzer *analyzer,
             }
             return BOOL_FALSE;
         }
+        case EXPR_FIELD_ACCESS: {
+            if (expr->data.field_access.base->kind == EXPR_IDENTIFIER) {
+                SymbolEntry *sym = lookup_symbol(analyzer, expr->data.field_access.base->data.identifier.name);
+                if (sym != NULL && sym->kind == SYMBOL_MODULE && sym->type->kind == SEM_TYPE_MODULE) {
+                    SymbolEntry *msym = lookup_symbol_in_scope(sym->type->data.module_type.module_scope,
+                                                               expr->data.field_access.field_name);
+                    if (msym != NULL && msym->is_public && msym->has_const_int_value) {
+                        *out_value = msym->const_int_value;
+                        return BOOL_TRUE;
+                    }
+                }
+            }
+            return BOOL_FALSE;
+        }
         case EXPR_UNARY: {
             int32_t_c89 v;
             if (!evaluate_constant_int(analyzer, expr->data.unary.operand, &v)) {
@@ -1373,6 +1398,31 @@ static SemanticType *load_imported_module(SemanticAnalyzer *analyzer,
                                                   BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
         }
     }
+    /* Pre-register compile-time integer constants so array lengths in structs can reference them */
+    for (decl = mod_unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_VARIABLE && decl->resolved_symbol == NULL &&
+            decl->data.variable.is_const && decl->data.variable.initializer != NULL) {
+            SemanticType *vtype = NULL;
+            int32_t_c89 cval = 0;
+            if (decl->data.variable.type_expr != NULL) {
+                if (decl->data.variable.type_expr->kind == TYPE_EXPR_NAMED) {
+                    vtype = lookup_builtin_type(analyzer, decl->data.variable.type_expr->data.named.name);
+                }
+            } else {
+                vtype = analyzer->type_comptime_int;
+            }
+            if (vtype != NULL &&
+                ((vtype->kind == SEM_TYPE_INTEGER && vtype->data.integer.bit_width <= 32U) ||
+                 vtype->kind == SEM_TYPE_COMPTIME_INT) &&
+                evaluate_constant_int(analyzer, decl->data.variable.initializer, &cval)) {
+                SymbolEntry *sym = define_symbol(analyzer, SYMBOL_GLOBAL_VARIABLE, decl->name, vtype,
+                                                 BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+                sym->has_const_int_value = BOOL_TRUE;
+                sym->const_int_value = cval;
+                decl->resolved_symbol = sym;
+            }
+        }
+    }
     for (decl = mod_unit->first_decl; decl != NULL; decl = decl->next) {
         if (decl->kind == DECL_TYPE_ALIAS &&
             decl->data.type_alias.aliased_type->kind == TYPE_EXPR_STRUCT) {
@@ -1480,9 +1530,7 @@ static SemanticType *load_imported_module(SemanticAnalyzer *analyzer,
             SemanticType *vtype = NULL;
             SemanticType *itype = NULL;
             SymbolEntry *sym;
-            if (decl->resolved_symbol != NULL &&
-                (decl->resolved_symbol->kind == SYMBOL_MODULE ||
-                 decl->resolved_symbol->kind == SYMBOL_TYPE)) {
+            if (decl->resolved_symbol != NULL) {
                 continue;
             }
             if (decl->data.variable.type_expr != NULL) {
@@ -1642,6 +1690,7 @@ static SemanticType *build_function_signature_type(SemanticAnalyzer *analyzer,
     return fn_type;
 }
 
+static SemanticType *lookup_builtin_type(SemanticAnalyzer *analyzer, StringSlice name);
 static SemanticType *resolve_type_expression(SemanticAnalyzer *analyzer,
                                              TypeExpression *type_expr) {
     SemanticType *result = NULL;
@@ -4299,11 +4348,15 @@ static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl)
     ParameterDecl *param;
     uint32_t_c89 gpr_index = 0U;
     uint32_t_c89 fpr_index = 0U;
+    SemanticType *saved_container = analyzer->current_container_type;
 
     if (decl->data.function.body == NULL || decl->data.function.body_analyzed) {
         return;
     }
     decl->data.function.body_analyzed = BOOL_TRUE;
+    if (decl->data.function.owner_container_type != NULL) {
+        analyzer->current_container_type = decl->data.function.owner_container_type;
+    }
 
     analyzer->current_return_type = decl->resolved_symbol->type->data.function.return_type;
     analyzer->current_local_bytes = 0;
@@ -4361,6 +4414,7 @@ static void analyze_function_body(SemanticAnalyzer *analyzer, Declaration *decl)
 
     analyze_statement(analyzer, decl->data.function.body);
     pop_scope(analyzer);
+    analyzer->current_container_type = saved_container;
 
     decl->data.function.local_frame_bytes =
         (int32_t_c89)align_up_u32((uint32_t_c89)analyzer->current_local_bytes, 16U);
@@ -4399,6 +4453,7 @@ static void register_struct_methods(SemanticAnalyzer *analyzer,
             SemanticMethodEntry *mentry;
 
             member->emitted_name = mangle_two_names(analyzer->arena, struct_name, member->name);
+            member->data.function.owner_container_type = struct_type;
 
             sym = (SymbolEntry *)memory_arena_allocate_zeroed(analyzer->arena, sizeof(SymbolEntry));
             sym->kind = SYMBOL_FUNCTION;
@@ -4458,6 +4513,32 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
             SemanticType *mtype = analyze_expression(analyzer, decl->data.variable.initializer, NULL);
             decl->resolved_symbol = define_symbol(analyzer, SYMBOL_MODULE, decl->name, mtype,
                                                   BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+        }
+    }
+
+    /* Pre-register top-level compile-time integer constants before struct/array resolution */
+    for (decl = unit->first_decl; decl != NULL; decl = decl->next) {
+        if (decl->kind == DECL_VARIABLE && decl->resolved_symbol == NULL &&
+            decl->data.variable.is_const && decl->data.variable.initializer != NULL) {
+            SemanticType *vtype = NULL;
+            int32_t_c89 cval = 0;
+            if (decl->data.variable.type_expr != NULL) {
+                if (decl->data.variable.type_expr->kind == TYPE_EXPR_NAMED) {
+                    vtype = lookup_builtin_type(analyzer, decl->data.variable.type_expr->data.named.name);
+                }
+            } else {
+                vtype = analyzer->type_comptime_int;
+            }
+            if (vtype != NULL &&
+                ((vtype->kind == SEM_TYPE_INTEGER && vtype->data.integer.bit_width <= 32U) ||
+                 vtype->kind == SEM_TYPE_COMPTIME_INT) &&
+                evaluate_constant_int(analyzer, decl->data.variable.initializer, &cval)) {
+                SymbolEntry *sym = define_symbol(analyzer, SYMBOL_GLOBAL_VARIABLE, decl->name, vtype,
+                                                 BOOL_TRUE, decl->is_public, decl->linkage, decl->location);
+                sym->has_const_int_value = BOOL_TRUE;
+                sym->const_int_value = cval;
+                decl->resolved_symbol = sym;
+            }
         }
     }
 
@@ -4570,9 +4651,7 @@ void semantic_analyzer_analyze_unit(SemanticAnalyzer *analyzer,
             SemanticType *vtype = NULL;
             SemanticType *itype = NULL;
             SymbolEntry *sym;
-            if (decl->resolved_symbol != NULL &&
-                (decl->resolved_symbol->kind == SYMBOL_MODULE ||
-                 decl->resolved_symbol->kind == SYMBOL_TYPE)) {
+            if (decl->resolved_symbol != NULL) {
                 continue;
             }
 
