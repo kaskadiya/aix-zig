@@ -32,10 +32,12 @@ struct SymbolEntry {
     bool_c89 has_const_int_value;
     int32_t_c89 const_int_value;
     /* PowerPC 604e register allocation metadata:
-     * allocated_reg: 0 = stack, 14..30 = callee-saved GPR
+     * allocated_reg: 0 = stack, 14..30 = callee-saved GPR (or slice.ptr)
+     * allocated_reg2: 0 = none, 15..30 = second callee-saved GPR (slice.len)
      * allocated_fpr: 0 = stack, 14..23 = callee-saved FPR (f32/f64) */
     bool_c89 is_address_taken;
     int32_t_c89 allocated_reg;
+    int32_t_c89 allocated_reg2;
     int32_t_c89 allocated_fpr;
     /* Template or function AST declaration */
     Declaration *generic_decl;

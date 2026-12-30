@@ -219,6 +219,82 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
+        /* Fold mr 4, rX; <op> 3, 3, 4 (or cmpw/cmplw/subf) -> direct rX operand */
+        {
+            int dst1, src1;
+            if (parse_mr(lines[i].text, &dst1, &src1) && dst1 == 4 && src1 >= 14) {
+                if (strcmp(lines[i1].text, "    cmpw 0, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    cmpw 0, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    cmplw 0, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    cmplw 0, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    add 3, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    add 3, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    subf 3, 4, 3") == 0) {
+                    sprintf(lines[i1].text, "    subf 3, %d, 3", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    mullw 3, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    mullw 3, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    and 3, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    and 3, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    or 3, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    or 3, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    xor 3, 3, 4") == 0) {
+                    sprintf(lines[i1].text, "    xor 3, 3, %d", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+            /* Fold mr 3, rX; stw/stb/sth 3, 0(5) -> stw/stb/sth rX, 0(5) */
+            if (parse_mr(lines[i].text, &dst1, &src1) && dst1 == 3 && src1 >= 14) {
+                if (strcmp(lines[i1].text, "    stw 3, 0(5)") == 0) {
+                    sprintf(lines[i1].text, "    stw %d, 0(5)", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    stb 3, 0(5)") == 0) {
+                    sprintf(lines[i1].text, "    stb %d, 0(5)", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (strcmp(lines[i1].text, "    sth 3, 0(5)") == 0) {
+                    sprintf(lines[i1].text, "    sth %d, 0(5)", src1);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+        }
+
         /* Fold mr 3, rX; <op> rD, rD, 3 -> <op> rD, rD, rX (and subf rD, 3, rD) */
         {
             int dst1, src1;
@@ -241,6 +317,104 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
                     rd >= 14 && ra == 3 && rb == rd) {
                     sprintf(lines[i1].text, "    subf %d, %d, %d", rd, src1, rd);
                     lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+        }
+
+        /* Indexed load folding: add 3, rA, rB; lwz/lbz/lhz/lha/lfs/lfd d, 0(3) -> lwzx/... d, rA, rB */
+        {
+            int ra, rb;
+            char trailing = '\0';
+            if (sscanf(lines[i].text, "    add 3, %d, %d%c", &ra, &rb, &trailing) == 2 && ra != 0) {
+                const char *xop = NULL;
+                int dst = 3;
+                if (strcmp(lines[i1].text, "    lwz 3, 0(3)") == 0) { xop = "lwzx"; dst = 3; }
+                else if (strcmp(lines[i1].text, "    lbz 3, 0(3)") == 0) { xop = "lbzx"; dst = 3; }
+                else if (strcmp(lines[i1].text, "    lhz 3, 0(3)") == 0) { xop = "lhzx"; dst = 3; }
+                else if (strcmp(lines[i1].text, "    lha 3, 0(3)") == 0) { xop = "lhax"; dst = 3; }
+                else if (strcmp(lines[i1].text, "    lfs 1, 0(3)") == 0) { xop = "lfsx"; dst = 1; }
+                else if (strcmp(lines[i1].text, "    lfd 1, 0(3)") == 0) { xop = "lfdx"; dst = 1; }
+                if (xop != NULL) {
+                    sprintf(lines[i].text, "    %s %d, %d, %d", xop, dst, ra, rb);
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+        }
+
+        /* Destination-register folding (GPR): <op> 3, <rest>; mr rD, 3 (rD >= 14) -> <op> rD, <rest> */
+        {
+            int dst_r, src_r;
+            if (strchr(lines[i].text, '\n') == NULL &&
+                parse_mr(lines[i1].text, &dst_r, &src_r) && dst_r >= 14 && src_r == 3 &&
+                strncmp(lines[i].text, "    ", 4U) == 0) {
+                char opname[16];
+                const char *p = lines[i].text + 4;
+                size_t olen = 0U;
+                while (p[olen] != '\0' && p[olen] != ' ' && olen + 1U < sizeof(opname)) {
+                    opname[olen] = p[olen];
+                    olen += 1U;
+                }
+                opname[olen] = '\0';
+                if (p[olen] == ' ' && p[olen + 1U] == '3' && p[olen + 2U] == ',' &&
+                    (strcmp(opname, "lwz") == 0 || strcmp(opname, "lbz") == 0 ||
+                     strcmp(opname, "lhz") == 0 || strcmp(opname, "lha") == 0 ||
+                     strcmp(opname, "lwzx") == 0 || strcmp(opname, "lbzx") == 0 ||
+                     strcmp(opname, "lhzx") == 0 || strcmp(opname, "lhax") == 0 ||
+                     strcmp(opname, "add") == 0 || strcmp(opname, "addi") == 0 ||
+                     strcmp(opname, "subf") == 0 || strcmp(opname, "mullw") == 0 ||
+                     strcmp(opname, "mulli") == 0 || strcmp(opname, "and") == 0 ||
+                     strcmp(opname, "andi.") == 0 || strcmp(opname, "or") == 0 ||
+                     strcmp(opname, "ori") == 0 || strcmp(opname, "xor") == 0 ||
+                     strcmp(opname, "xori") == 0 || strcmp(opname, "rlwinm") == 0 ||
+                     strcmp(opname, "slw") == 0 || strcmp(opname, "srw") == 0 ||
+                     strcmp(opname, "sraw") == 0 || strcmp(opname, "srawi") == 0 ||
+                     strcmp(opname, "mr") == 0 || strcmp(opname, "li") == 0 ||
+                     strcmp(opname, "extsb") == 0 || strcmp(opname, "neg") == 0)) {
+                    char rest[128];
+                    strncpy(rest, p + olen + 2U, sizeof(rest) - 1U);
+                    rest[sizeof(rest) - 1U] = '\0';
+                    sprintf(lines[i].text, "    %s %d%s", opname, dst_r, rest);
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+        }
+
+        /* Destination-register folding (FPR): <fop> 1, <rest>; fmr fD, 1 (fD >= 14) -> <fop> fD, <rest> */
+        {
+            int dst_f, src_f;
+            if (strchr(lines[i].text, '\n') == NULL &&
+                parse_fmr(lines[i1].text, &dst_f, &src_f) && dst_f >= 14 && src_f == 1 &&
+                strncmp(lines[i].text, "    ", 4U) == 0) {
+                char opname[16];
+                const char *p = lines[i].text + 4;
+                size_t olen = 0U;
+                while (p[olen] != '\0' && p[olen] != ' ' && olen + 1U < sizeof(opname)) {
+                    opname[olen] = p[olen];
+                    olen += 1U;
+                }
+                opname[olen] = '\0';
+                if (p[olen] == ' ' && p[olen + 1U] == '1' && p[olen + 2U] == ',' &&
+                    (strcmp(opname, "fadd") == 0 || strcmp(opname, "fadds") == 0 ||
+                     strcmp(opname, "fsub") == 0 || strcmp(opname, "fsubs") == 0 ||
+                     strcmp(opname, "fmul") == 0 || strcmp(opname, "fmuls") == 0 ||
+                     strcmp(opname, "fdiv") == 0 || strcmp(opname, "fdivs") == 0 ||
+                     strcmp(opname, "fmadd") == 0 || strcmp(opname, "fmadds") == 0 ||
+                     strcmp(opname, "fmsub") == 0 || strcmp(opname, "fmsubs") == 0 ||
+                     strcmp(opname, "fsel") == 0 || strcmp(opname, "fabs") == 0 ||
+                     strcmp(opname, "fneg") == 0 || strcmp(opname, "fmr") == 0 ||
+                     strcmp(opname, "lfd") == 0 || strcmp(opname, "lfs") == 0 ||
+                     strcmp(opname, "lfdx") == 0 || strcmp(opname, "lfsx") == 0)) {
+                    char rest[128];
+                    strncpy(rest, p + olen + 2U, sizeof(rest) - 1U);
+                    rest[sizeof(rest) - 1U] = '\0';
+                    sprintf(lines[i].text, "    %s %d%s", opname, dst_f, rest);
+                    lines[i1].deleted = BOOL_TRUE;
                     changed = BOOL_TRUE;
                     continue;
                 }
@@ -739,6 +913,79 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
     return changed;
 }
 
+static void eliminate_unused_leaf_frames(AsmLine *lines, size_t count) {
+    size_t i = 0U;
+    while (i < count) {
+        size_t fn_start;
+        size_t fn_end;
+        size_t k;
+        size_t idx_stw31 = (size_t)-1;
+        size_t idx_stwu = (size_t)-1;
+        size_t idx_mr31 = (size_t)-1;
+        size_t idx_addi1 = (size_t)-1;
+        size_t idx_lwz31 = (size_t)-1;
+        bool_c89 ok = BOOL_TRUE;
+
+        if (lines[i].deleted || lines[i].text[0] != '.' ||
+            strchr(lines[i].text, ':') == NULL) {
+            i += 1U;
+            continue;
+        }
+        fn_start = i;
+        fn_end = i + 1U;
+        while (fn_end < count) {
+            if (!lines[fn_end].deleted &&
+                (strncmp(lines[fn_end].text, "    .csect ", 11U) == 0 ||
+                 (lines[fn_end].text[0] == '.' && strchr(lines[fn_end].text, ':') != NULL))) {
+                break;
+            }
+            fn_end += 1U;
+        }
+
+        for (k = fn_start + 1U; k < fn_end; k += 1U) {
+            if (lines[k].deleted) continue;
+            if (strncmp(lines[k].text, "    bl ", 7U) == 0 ||
+                strcmp(lines[k].text, "    bctrl") == 0 ||
+                strncmp(lines[k].text, "    mflr ", 9U) == 0 ||
+                strncmp(lines[k].text, "    mtlr ", 9U) == 0) {
+                ok = BOOL_FALSE;
+                break;
+            }
+            if (strcmp(lines[k].text, "    stw 31, -4(1)") == 0 && idx_stw31 == (size_t)-1) {
+                idx_stw31 = k;
+            } else if (strncmp(lines[k].text, "    stwu 1, -", 13U) == 0 && idx_stwu == (size_t)-1) {
+                idx_stwu = k;
+            } else if (strcmp(lines[k].text, "    mr 31, 1") == 0 && idx_mr31 == (size_t)-1) {
+                idx_mr31 = k;
+            } else if (strncmp(lines[k].text, "    addi 1, 1, ", 15U) == 0) {
+                if (idx_addi1 != (size_t)-1) { ok = BOOL_FALSE; break; }
+                idx_addi1 = k;
+            } else if (strcmp(lines[k].text, "    lwz 31, -4(1)") == 0) {
+                if (idx_lwz31 != (size_t)-1) { ok = BOOL_FALSE; break; }
+                idx_lwz31 = k;
+            } else if (idx_mr31 != (size_t)-1 && idx_addi1 == (size_t)-1) {
+                if (strstr(lines[k].text, "(31)") != NULL ||
+                    (strncmp(lines[k].text, "    addi ", 9U) == 0 && strstr(lines[k].text, ", 31,") != NULL) ||
+                    (strncmp(lines[k].text, "    add ", 8U) == 0 && strstr(lines[k].text, ", 31,") != NULL) ||
+                    (strncmp(lines[k].text, "    mr ", 7U) == 0 && strstr(lines[k].text, ", 31") != NULL)) {
+                    ok = BOOL_FALSE;
+                    break;
+                }
+            }
+        }
+
+        if (ok && idx_stw31 != (size_t)-1 && idx_stwu != (size_t)-1 &&
+            idx_mr31 != (size_t)-1 && idx_addi1 != (size_t)-1 && idx_lwz31 != (size_t)-1) {
+            lines[idx_stw31].deleted = BOOL_TRUE;
+            lines[idx_stwu].deleted = BOOL_TRUE;
+            lines[idx_mr31].deleted = BOOL_TRUE;
+            lines[idx_addi1].deleted = BOOL_TRUE;
+            lines[idx_lwz31].deleted = BOOL_TRUE;
+        }
+        i = fn_end;
+    }
+}
+
 bool_c89 powerpc_optimizer_optimize_file(const char *asm_path,
                                          PeepholeStats *out_stats) {
     FILE *fp;
@@ -788,6 +1035,7 @@ bool_c89 powerpc_optimizer_optimize_file(const char *asm_path,
             break;
         }
     }
+    eliminate_unused_leaf_frames(lines, count);
 
     fp = fopen(asm_path, "wb");
     if (fp == NULL) {

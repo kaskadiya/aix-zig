@@ -608,6 +608,70 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
             bool_c89 has_bounds = BOOL_FALSE;
             int32_t_c89 len_slot = 0;
 
+            /* PowerPC 604e fast path: slice in callee-saved GPR pair (rPtr, rLen) */
+            if (base_type != NULL && base_type->kind == SEM_TYPE_SLICE &&
+                expr->data.index_access.base->kind == EXPR_IDENTIFIER &&
+                expr->data.index_access.base->data.identifier.resolved_symbol != NULL &&
+                expr->data.index_access.base->data.identifier.resolved_symbol->allocated_reg2 >= 15) {
+                SymbolEntry *bsym = expr->data.index_access.base->data.identifier.resolved_symbol;
+                int rptr = (int)bsym->allocated_reg;
+                int rlen = (int)bsym->allocated_reg2;
+                int ridx = 0;
+                elem_size = base_type->data.slice.element_type->size_bytes;
+                if (expr->data.index_access.index->kind == EXPR_IDENTIFIER &&
+                    expr->data.index_access.index->data.identifier.resolved_symbol != NULL &&
+                    expr->data.index_access.index->data.identifier.resolved_symbol->allocated_reg >= 14 &&
+                    expr->data.index_access.index->data.identifier.resolved_symbol->allocated_reg2 == 0) {
+                    ridx = (int)expr->data.index_access.index->data.identifier.resolved_symbol->allocated_reg;
+                }
+                if (ridx >= 14) {
+                    if (!emitter->strip_safety_checks) {
+                        uint32_t_c89 lbl_ok = allocate_label(emitter);
+                        fprintf(emitter->output, "    cmplw 0, %d, %d\n", ridx, rlen);
+                        fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_ok);
+                        fprintf(emitter->output, "    tw 31, 0, 0\n");
+                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+                    }
+                    if (elem_size == 1U) {
+                        fprintf(emitter->output, "    add 3, %d, %d\n", rptr, ridx);
+                    } else if (elem_size == 2U) {
+                        fprintf(emitter->output, "    rlwinm 3, %d, 1, 0, 30\n", ridx);
+                        fprintf(emitter->output, "    add 3, %d, 3\n", rptr);
+                    } else if (elem_size == 4U) {
+                        fprintf(emitter->output, "    rlwinm 3, %d, 2, 0, 29\n", ridx);
+                        fprintf(emitter->output, "    add 3, %d, 3\n", rptr);
+                    } else if (elem_size == 8U) {
+                        fprintf(emitter->output, "    rlwinm 3, %d, 3, 0, 28\n", ridx);
+                        fprintf(emitter->output, "    add 3, %d, 3\n", rptr);
+                    } else {
+                        emit_load_immediate(emitter, 3, (int32_t_c89)elem_size);
+                        fprintf(emitter->output, "    mullw 3, %d, 3\n", ridx);
+                        fprintf(emitter->output, "    add 3, %d, 3\n", rptr);
+                    }
+                } else {
+                    emit_expression(emitter, expr->data.index_access.index);
+                    if (!emitter->strip_safety_checks) {
+                        uint32_t_c89 lbl_ok = allocate_label(emitter);
+                        fprintf(emitter->output, "    cmplw 0, 3, %d\n", rlen);
+                        fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_ok);
+                        fprintf(emitter->output, "    tw 31, 0, 0\n");
+                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
+                    }
+                    if (elem_size == 2U) {
+                        fprintf(emitter->output, "    rlwinm 3, 3, 1, 0, 30\n");
+                    } else if (elem_size == 4U) {
+                        fprintf(emitter->output, "    rlwinm 3, 3, 2, 0, 29\n");
+                    } else if (elem_size == 8U) {
+                        fprintf(emitter->output, "    rlwinm 3, 3, 3, 0, 28\n");
+                    } else if (elem_size != 1U) {
+                        emit_load_immediate(emitter, 4, (int32_t_c89)elem_size);
+                        fprintf(emitter->output, "    mullw 3, 3, 4\n");
+                    }
+                    fprintf(emitter->output, "    add 3, %d, 3\n", rptr);
+                }
+                break;
+            }
+
             /* PowerPC 604e fast path: unchecked local slice[reg] with zero temp spills */
             if (emitter->strip_safety_checks &&
                 base_type != NULL && base_type->kind == SEM_TYPE_SLICE &&
@@ -1527,17 +1591,36 @@ static void emit_builtin_call(PowerPcEmitter *emitter, Expression *expr) {
         bool_c89 is_min = string_slice_equals_cstr(name, "@min");
         uint32_t_c89 lbl_done = allocate_label(emitter);
         if (type_is_float(expr->resolved_type)) {
-            emit_expression(emitter, arg1->expression);
-            emit_push_f1(emitter);
-            emit_expression(emitter, arg2->expression);
-            fprintf(emitter->output, "    fmr 2, 1\n");
-            emit_pop_fp_into(emitter, 1);
-            /* PowerPC 604e branchless fsel: f0 = a - b; if f0 >= 0 select b (min) or a (max) */
-            fprintf(emitter->output, "    fsub 0, 1, 2\n");
-            if (is_min) {
-                fprintf(emitter->output, "    fsel 1, 0, 2, 1\n");
+            int fa = expr_allocated_fpr(arg1->expression);
+            int fb = expr_allocated_fpr(arg2->expression);
+            if (fa >= 14 && fb >= 14) {
+                fprintf(emitter->output, "    fsub 0, %d, %d\n", fa, fb);
+                if (is_min) {
+                    fprintf(emitter->output, "    fsel 1, 0, %d, %d\n", fb, fa);
+                } else {
+                    fprintf(emitter->output, "    fsel 1, 0, %d, %d\n", fa, fb);
+                }
+            } else if (fb >= 14) {
+                emit_expression(emitter, arg1->expression);
+                fprintf(emitter->output, "    fsub 0, 1, %d\n", fb);
+                if (is_min) {
+                    fprintf(emitter->output, "    fsel 1, 0, %d, 1\n", fb);
+                } else {
+                    fprintf(emitter->output, "    fsel 1, 0, 1, %d\n", fb);
+                }
             } else {
-                fprintf(emitter->output, "    fsel 1, 0, 1, 2\n");
+                emit_expression(emitter, arg1->expression);
+                emit_push_f1(emitter);
+                emit_expression(emitter, arg2->expression);
+                fprintf(emitter->output, "    fmr 2, 1\n");
+                emit_pop_fp_into(emitter, 1);
+                /* PowerPC 604e branchless fsel: f0 = a - b; if f0 >= 0 select b (min) or a (max) */
+                fprintf(emitter->output, "    fsub 0, 1, 2\n");
+                if (is_min) {
+                    fprintf(emitter->output, "    fsel 1, 0, 2, 1\n");
+                } else {
+                    fprintf(emitter->output, "    fsel 1, 0, 1, 2\n");
+                }
             }
         } else {
             bool_c89 is_signed = type_is_signed_int(expr->resolved_type);
@@ -2290,7 +2373,10 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             } else if (sym->has_const_int_value && !type_is_64_int(sym->type)) {
                 emit_load_immediate(emitter, 3, sym->const_int_value);
             } else if (sym->kind == SYMBOL_LOCAL_VARIABLE || sym->kind == SYMBOL_PARAMETER) {
-                if (sym->allocated_reg >= 14) {
+                if (sym->allocated_reg2 >= 15) {
+                    fprintf(emitter->output, "    mr 3, %d\n", (int)sym->allocated_reg);
+                    fprintf(emitter->output, "    mr 4, %d\n", (int)sym->allocated_reg2);
+                } else if (sym->allocated_reg >= 14) {
                     fprintf(emitter->output, "    mr 3, %d\n", (int)sym->allocated_reg);
                 } else if (sym->allocated_fpr >= 14) {
                     fprintf(emitter->output, "    fmr 1, %d\n", (int)sym->allocated_fpr);
@@ -2417,12 +2503,14 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 int reg_r = 0;
                 if (expr->data.binary.left->kind == EXPR_IDENTIFIER &&
                     expr->data.binary.left->data.identifier.resolved_symbol != NULL &&
-                    expr->data.binary.left->data.identifier.resolved_symbol->allocated_reg >= 14) {
+                    expr->data.binary.left->data.identifier.resolved_symbol->allocated_reg >= 14 &&
+                    expr->data.binary.left->data.identifier.resolved_symbol->allocated_reg2 == 0) {
                     reg_l = (int)expr->data.binary.left->data.identifier.resolved_symbol->allocated_reg;
                 }
                 if (expr->data.binary.right->kind == EXPR_IDENTIFIER &&
                     expr->data.binary.right->data.identifier.resolved_symbol != NULL &&
-                    expr->data.binary.right->data.identifier.resolved_symbol->allocated_reg >= 14) {
+                    expr->data.binary.right->data.identifier.resolved_symbol->allocated_reg >= 14 &&
+                    expr->data.binary.right->data.identifier.resolved_symbol->allocated_reg2 == 0) {
                     reg_r = (int)expr->data.binary.right->data.identifier.resolved_symbol->allocated_reg;
                 }
 
@@ -2528,6 +2616,63 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                 if (reg_r >= 14) {
                     emit_expression(emitter, expr->data.binary.left);
                     fprintf(emitter->output, "    mr 4, %d\n", reg_r);
+                } else if (reg_l >= 14 &&
+                           (op == BINARY_ADD || op == BINARY_SUBTRACT || op == BINARY_MULTIPLY ||
+                            op == BINARY_BITWISE_AND || op == BINARY_BITWISE_OR || op == BINARY_BITWISE_XOR ||
+                            op == BINARY_SHIFT_LEFT || op == BINARY_SHIFT_RIGHT ||
+                            op == BINARY_EQUAL || op == BINARY_NOT_EQUAL ||
+                            op == BINARY_LESS || op == BINARY_LESS_EQUAL ||
+                            op == BINARY_GREATER || op == BINARY_GREATER_EQUAL)) {
+                    /* Left is callee-saved GPR: evaluate right into r3 with zero temp-stack spill */
+                    emit_expression(emitter, expr->data.binary.right);
+                    if (op == BINARY_ADD) {
+                        fprintf(emitter->output, "    add 3, %d, 3\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_SUBTRACT) {
+                        fprintf(emitter->output, "    subf 3, 3, %d\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_MULTIPLY) {
+                        fprintf(emitter->output, "    mullw 3, %d, 3\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_BITWISE_AND) {
+                        fprintf(emitter->output, "    and 3, %d, 3\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_BITWISE_OR) {
+                        fprintf(emitter->output, "    or 3, %d, 3\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_BITWISE_XOR) {
+                        fprintf(emitter->output, "    xor 3, %d, 3\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_SHIFT_LEFT) {
+                        fprintf(emitter->output, "    slw 3, %d, 3\n", reg_l);
+                        break;
+                    }
+                    if (op == BINARY_SHIFT_RIGHT) {
+                        fprintf(emitter->output, "    %s 3, %d, 3\n", is_signed ? "sraw" : "srw", reg_l);
+                        break;
+                    }
+                    {
+                        uint32_t_c89 lbl_done = allocate_label(emitter);
+                        const char *br = "beq";
+                        if (op == BINARY_EQUAL) br = "beq";
+                        else if (op == BINARY_NOT_EQUAL) br = "bne";
+                        else if (op == BINARY_LESS) br = "blt";
+                        else if (op == BINARY_LESS_EQUAL) br = "ble";
+                        else if (op == BINARY_GREATER) br = "bgt";
+                        else if (op == BINARY_GREATER_EQUAL) br = "bge";
+                        fprintf(emitter->output, "    %s 0, %d, 3\n", is_signed ? "cmpw" : "cmplw", reg_l);
+                        fprintf(emitter->output, "    li 3, 1\n");
+                        fprintf(emitter->output, "    %s L_%lu\n", br, (unsigned long)lbl_done);
+                        fprintf(emitter->output, "    li 3, 0\n");
+                        fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_done);
+                        break;
+                    }
                 } else if (expr->data.binary.right->kind == EXPR_INTEGER_LITERAL &&
                            !expr->data.binary.right->data.integer_literal.is_negative &&
                            expr->data.binary.right->data.integer_literal.value_lo <= 32767U) {
@@ -2760,10 +2905,13 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
                     expr->data.field_access.base->data.identifier.resolved_symbol != NULL &&
                     (expr->data.field_access.base->data.identifier.resolved_symbol->kind == SYMBOL_LOCAL_VARIABLE ||
                      expr->data.field_access.base->data.identifier.resolved_symbol->kind == SYMBOL_PARAMETER)) {
-                    int32_t_c89 off = AIX_LOCAL_BASE_OFFSET +
-                                      expr->data.field_access.base->data.identifier.resolved_symbol->stack_offset +
-                                      (want_len ? 4 : 0);
-                    emit_fp_load_word(emitter, 3, off);
+                    SymbolEntry *ssym = expr->data.field_access.base->data.identifier.resolved_symbol;
+                    if (ssym->allocated_reg2 >= 15) {
+                        fprintf(emitter->output, "    mr 3, %d\n",
+                                (int)(want_len ? ssym->allocated_reg2 : ssym->allocated_reg));
+                        break;
+                    }
+                    emit_fp_load_word(emitter, 3, AIX_LOCAL_BASE_OFFSET + ssym->stack_offset + (want_len ? 4 : 0));
                     break;
                 }
                 emit_expression(emitter, expr->data.field_access.base);
@@ -3121,7 +3269,14 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
             }
             {
                 SymbolEntry *sym = stmt->data.var_decl.resolved_symbol;
-                if (sym->allocated_reg >= 14) {
+                if (sym->allocated_reg2 >= 15) {
+                    if (stmt->data.var_decl.initializer != NULL &&
+                        stmt->data.var_decl.initializer->kind != EXPR_UNDEFINED_LITERAL) {
+                        emit_expression_as_type(emitter, stmt->data.var_decl.initializer, sym->type);
+                        fprintf(emitter->output, "    mr %d, 3\n", (int)sym->allocated_reg);
+                        fprintf(emitter->output, "    mr %d, 4\n", (int)sym->allocated_reg2);
+                    }
+                } else if (sym->allocated_reg >= 14) {
                     Expression *init_e = stmt->data.var_decl.initializer;
                     if (init_e != NULL && init_e->kind != EXPR_UNDEFINED_LITERAL) {
                         if (init_e->kind == EXPR_INTEGER_LITERAL &&
@@ -3176,6 +3331,16 @@ static void emit_statement(PowerPcEmitter *emitter, Statement *stmt) {
                     case ASSIGN_DIVIDE:   fprintf(emitter->output, "    %s %d, %d, 1\n", is_single ? "fdivs" : "fdiv", freg, freg); break;
                     default:              fprintf(emitter->output, "    fmr %d, 1\n", freg); break;
                 }
+                break;
+            }
+
+            if (stmt->data.assignment.target->kind == EXPR_IDENTIFIER &&
+                stmt->data.assignment.target->data.identifier.resolved_symbol != NULL &&
+                stmt->data.assignment.target->data.identifier.resolved_symbol->allocated_reg2 >= 15) {
+                SymbolEntry *ssym = stmt->data.assignment.target->data.identifier.resolved_symbol;
+                emit_expression_as_type(emitter, stmt->data.assignment.value, target_type);
+                fprintf(emitter->output, "    mr %d, 3\n", (int)ssym->allocated_reg);
+                fprintf(emitter->output, "    mr %d, 4\n", (int)ssym->allocated_reg2);
                 break;
             }
 
@@ -3634,6 +3799,17 @@ static bool_c89 sym_is_regalloc_eligible(const SymbolEntry *sym) {
     return BOOL_FALSE;
 }
 
+static bool_c89 sym_is_slice_regalloc_eligible(const SymbolEntry *sym) {
+    if (sym == NULL || sym->is_address_taken || sym->has_const_int_value ||
+        sym->allocated_reg != 0 || sym->allocated_reg2 != 0 || sym->allocated_fpr != 0) {
+        return BOOL_FALSE;
+    }
+    if (sym->kind != SYMBOL_LOCAL_VARIABLE && sym->kind != SYMBOL_PARAMETER) {
+        return BOOL_FALSE;
+    }
+    return (sym->type != NULL && sym->type->kind == SEM_TYPE_SLICE) ? BOOL_TRUE : BOOL_FALSE;
+}
+
 static bool_c89 sym_is_fpr_alloc_eligible(const SymbolEntry *sym) {
     if (sym == NULL || sym->is_address_taken || sym->has_const_int_value ||
         sym->allocated_reg != 0 || sym->allocated_fpr != 0) {
@@ -3699,7 +3875,8 @@ static void mark_addr_taken_expr(Expression *expr) {
                 expr->data.index_access.base->kind == EXPR_IDENTIFIER &&
                 expr->data.index_access.base->data.identifier.resolved_symbol != NULL &&
                 expr->data.index_access.base->resolved_type != NULL &&
-                expr->data.index_access.base->resolved_type->kind != SEM_TYPE_POINTER) {
+                expr->data.index_access.base->resolved_type->kind != SEM_TYPE_POINTER &&
+                expr->data.index_access.base->resolved_type->kind != SEM_TYPE_SLICE) {
                 expr->data.index_access.base->data.identifier.resolved_symbol->is_address_taken = BOOL_TRUE;
             }
             mark_addr_taken_expr(expr->data.index_access.base);
@@ -3710,7 +3887,8 @@ static void mark_addr_taken_expr(Expression *expr) {
                 expr->data.slice_expr.base->kind == EXPR_IDENTIFIER &&
                 expr->data.slice_expr.base->data.identifier.resolved_symbol != NULL &&
                 expr->data.slice_expr.base->resolved_type != NULL &&
-                expr->data.slice_expr.base->resolved_type->kind != SEM_TYPE_POINTER) {
+                expr->data.slice_expr.base->resolved_type->kind != SEM_TYPE_POINTER &&
+                expr->data.slice_expr.base->resolved_type->kind != SEM_TYPE_SLICE) {
                 expr->data.slice_expr.base->data.identifier.resolved_symbol->is_address_taken = BOOL_TRUE;
             }
             mark_addr_taken_expr(expr->data.slice_expr.base);
@@ -3722,7 +3900,8 @@ static void mark_addr_taken_expr(Expression *expr) {
                 expr->data.field_access.base->kind == EXPR_IDENTIFIER &&
                 expr->data.field_access.base->data.identifier.resolved_symbol != NULL &&
                 expr->data.field_access.base->resolved_type != NULL &&
-                expr->data.field_access.base->resolved_type->kind != SEM_TYPE_POINTER) {
+                expr->data.field_access.base->resolved_type->kind != SEM_TYPE_POINTER &&
+                expr->data.field_access.base->resolved_type->kind != SEM_TYPE_SLICE) {
                 expr->data.field_access.base->data.identifier.resolved_symbol->is_address_taken = BOOL_TRUE;
             }
             mark_addr_taken_expr(expr->data.field_access.base);
@@ -3878,6 +4057,10 @@ static void assign_regalloc_locals_stmt(Statement *stmt, int *num_alloc_regs, in
                 if (*num_alloc_regs < 17 && sym_is_regalloc_eligible(stmt->data.var_decl.resolved_symbol)) {
                     stmt->data.var_decl.resolved_symbol->allocated_reg = 14 + *num_alloc_regs;
                     *num_alloc_regs += 1;
+                } else if (*num_alloc_regs + 2 <= 17 && sym_is_slice_regalloc_eligible(stmt->data.var_decl.resolved_symbol)) {
+                    stmt->data.var_decl.resolved_symbol->allocated_reg = 14 + *num_alloc_regs;
+                    stmt->data.var_decl.resolved_symbol->allocated_reg2 = 15 + *num_alloc_regs;
+                    *num_alloc_regs += 2;
                 } else if (*num_alloc_fprs < 10 && sym_is_fpr_alloc_eligible(stmt->data.var_decl.resolved_symbol)) {
                     stmt->data.var_decl.resolved_symbol->allocated_fpr = 14 + *num_alloc_fprs;
                     *num_alloc_fprs += 1;
@@ -4075,6 +4258,10 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
             if (num_alloc_regs < 17 && sym_is_regalloc_eligible(param->resolved_symbol)) {
                 param->resolved_symbol->allocated_reg = 14 + num_alloc_regs;
                 num_alloc_regs += 1;
+            } else if (num_alloc_regs + 2 <= 17 && sym_is_slice_regalloc_eligible(param->resolved_symbol)) {
+                param->resolved_symbol->allocated_reg = 14 + num_alloc_regs;
+                param->resolved_symbol->allocated_reg2 = 15 + num_alloc_regs;
+                num_alloc_regs += 2;
             } else if (num_alloc_fprs < 10 && sym_is_fpr_alloc_eligible(param->resolved_symbol) &&
                        param->resolved_symbol->param_index < 13U) {
                 param->resolved_symbol->allocated_fpr = 14 + num_alloc_fprs;
@@ -4154,6 +4341,21 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
         {
             int32_t_c89 dst_off = AIX_LOCAL_BASE_OFFSET + psym->stack_offset;
             uint32_t_c89 idx = psym->param_index;
+            if (psym->allocated_reg2 >= 15) {
+                if (idx < 8U) {
+                    fprintf(emitter->output, "    mr %d, %u\n", (int)psym->allocated_reg, (unsigned int)(3U + idx));
+                } else {
+                    int32_t_c89 src_off = total_frame + AIX_CALLER_STACK_ARG_OFFSET + (int32_t_c89)((idx - 8U) * 4U);
+                    emit_fp_load_word(emitter, (int)psym->allocated_reg, src_off);
+                }
+                if (idx + 1U < 8U) {
+                    fprintf(emitter->output, "    mr %d, %u\n", (int)psym->allocated_reg2, (unsigned int)(4U + idx));
+                } else {
+                    int32_t_c89 src_off = total_frame + AIX_CALLER_STACK_ARG_OFFSET + (int32_t_c89)((idx + 1U - 8U) * 4U);
+                    emit_fp_load_word(emitter, (int)psym->allocated_reg2, src_off);
+                }
+                continue;
+            }
             if (psym->allocated_reg >= 14) {
                 if (idx < 8U) {
                     fprintf(emitter->output, "    mr %d, %u\n", (int)psym->allocated_reg, (unsigned int)(3U + idx));
