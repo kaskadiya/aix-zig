@@ -62,6 +62,12 @@ static bool_c89 parse_mr(const char *s, int *out_dst, int *out_src) {
             sscanf(s + 7, "%d, %d%c", out_dst, out_src, &trailing) == 2) ? BOOL_TRUE : BOOL_FALSE;
 }
 
+static bool_c89 parse_fmr(const char *s, int *out_dst, int *out_src) {
+    char trailing = '\0';
+    return (strncmp(s, "    fmr ", 8U) == 0 &&
+            sscanf(s + 8, "%d, %d%c", out_dst, out_src, &trailing) == 2) ? BOOL_TRUE : BOOL_FALSE;
+}
+
 static bool_c89 parse_label_def(const char *s, unsigned long *out_lbl) {
     char tail[8];
     if (strncmp(s, "L_", 2U) != 0) {
@@ -182,8 +188,8 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
-        /* Trivial self-move: mr R, R */
-        if (parse_mr(lines[i].text, &r1, &r2) && r1 == r2) {
+        /* Trivial self-move: mr R, R or fmr F, F */
+        if ((parse_mr(lines[i].text, &r1, &r2) || parse_fmr(lines[i].text, &r1, &r2)) && r1 == r2) {
             lines[i].deleted = BOOL_TRUE;
             changed = BOOL_TRUE;
             continue;
@@ -241,12 +247,50 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             }
         }
 
-        /* Redundant round-trip copy: mr rX, 3; mr 3, rX -> mr rX, 3 */
+        /* Fold fmr 1, fX; fadd/fsub/fmul/fdiv fD, fD, 1 -> fadd/fsub/fmul/fdiv fD, fD, fX */
+        {
+            int fdst, fsrc;
+            if (parse_fmr(lines[i].text, &fdst, &fsrc) && fdst == 1 && fsrc >= 14) {
+                char opname[16];
+                int fd, fa, fb;
+                char trailing = '\0';
+                if (sscanf(lines[i1].text, "    %15s %d, %d, %d%c", opname, &fd, &fa, &fb, &trailing) == 4 &&
+                    fd >= 14 && fd == fa && fb == 1 &&
+                    (strcmp(opname, "fadd") == 0 || strcmp(opname, "fadds") == 0 ||
+                     strcmp(opname, "fsub") == 0 || strcmp(opname, "fsubs") == 0 ||
+                     strcmp(opname, "fmul") == 0 || strcmp(opname, "fmuls") == 0 ||
+                     strcmp(opname, "fdiv") == 0 || strcmp(opname, "fdivs") == 0)) {
+                    sprintf(lines[i1].text, "    %s %d, %d, %d", opname, fd, fa, fsrc);
+                    lines[i].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
+        }
+
+        /* Fold lfd/lfs 1, 0(11); fmr fD, 1 -> lfd/lfs fD, 0(11) */
+        {
+            int fdst, fsrc;
+            if ((strcmp(lines[i].text, "    lfd 1, 0(11)") == 0 ||
+                 strcmp(lines[i].text, "    lfs 1, 0(11)") == 0) &&
+                parse_fmr(lines[i1].text, &fdst, &fsrc) && fdst >= 14 && fsrc == 1) {
+                sprintf(lines[i].text, "    %s %d, 0(11)",
+                        (lines[i].text[6] == 'd') ? "lfd" : "lfs", fdst);
+                lines[i1].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
+        }
+
+        /* Redundant round-trip copy: mr rX, 3; mr 3, rX -> mr rX, 3 (and fmr) */
         {
             int dst1, src1, dst2, src2;
-            if (parse_mr(lines[i].text, &dst1, &src1) &&
-                parse_mr(lines[i1].text, &dst2, &src2) &&
-                dst1 == src2 && src1 == dst2) {
+            if ((parse_mr(lines[i].text, &dst1, &src1) &&
+                 parse_mr(lines[i1].text, &dst2, &src2) &&
+                 dst1 == src2 && src1 == dst2) ||
+                (parse_fmr(lines[i].text, &dst1, &src1) &&
+                 parse_fmr(lines[i1].text, &dst2, &src2) &&
+                 dst1 == src2 && src1 == dst2)) {
                 lines[i1].deleted = BOOL_TRUE;
                 changed = BOOL_TRUE;
                 continue;
@@ -437,6 +481,37 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
                     changed = BOOL_TRUE;
                     continue;
                 }
+            }
+        }
+
+        /* Dead slice ptr load: lwz 3, off1(31); lwz 4, off2(31); mr 3, 4 -> lwz 3, off2(31) */
+        if (parse_lwz_r3_fp(lines[i].text, &off1) &&
+            parse_lwz_r4_fp(lines[i1].text, &off2) &&
+            parse_mr(lines[i2].text, &r1, &r2) && r1 == 3 && r2 == 4) {
+            sprintf(lines[i].text, "    lwz 3, %ld(31)", off2);
+            lines[i1].deleted = BOOL_TRUE;
+            lines[i2].deleted = BOOL_TRUE;
+            changed = BOOL_TRUE;
+            continue;
+        }
+
+        /* Direct register compare-branch: mr 3, rX; cmpwi/cmplwi 0, 3, IMM; b<cc> L -> cmpwi/cmplwi 0, rX, IMM; b<cc> L */
+        if (parse_mr(lines[i].text, &r1, &r2) && r1 == 3 && r2 >= 14 &&
+            parse_cond_branch(lines[i2].text, br_op1, &lbl1)) {
+            char trailing = '\0';
+            if (strncmp(lines[i1].text, "    cmpwi 0, 3, ", 16U) == 0 &&
+                sscanf(lines[i1].text + 16, "%ld%c", &imm, &trailing) == 1) {
+                sprintf(lines[i1].text, "    cmpwi 0, %d, %ld", r2, imm);
+                lines[i].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
+            if (strncmp(lines[i1].text, "    cmplwi 0, 3, ", 17U) == 0 &&
+                sscanf(lines[i1].text + 17, "%ld%c", &imm, &trailing) == 1) {
+                sprintf(lines[i1].text, "    cmplwi 0, %d, %ld", r2, imm);
+                lines[i].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
             }
         }
 

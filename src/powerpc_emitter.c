@@ -608,14 +608,49 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
             bool_c89 has_bounds = BOOL_FALSE;
             int32_t_c89 len_slot = 0;
 
+            /* PowerPC 604e fast path: unchecked local slice[reg] with zero temp spills */
+            if (emitter->strip_safety_checks &&
+                base_type != NULL && base_type->kind == SEM_TYPE_SLICE &&
+                expr->data.index_access.base->kind == EXPR_IDENTIFIER &&
+                expr->data.index_access.base->data.identifier.resolved_symbol != NULL &&
+                (expr->data.index_access.base->data.identifier.resolved_symbol->kind == SYMBOL_LOCAL_VARIABLE ||
+                 expr->data.index_access.base->data.identifier.resolved_symbol->kind == SYMBOL_PARAMETER) &&
+                expr->data.index_access.index->kind == EXPR_IDENTIFIER &&
+                expr->data.index_access.index->data.identifier.resolved_symbol != NULL &&
+                expr->data.index_access.index->data.identifier.resolved_symbol->allocated_reg >= 14) {
+                SymbolEntry *bsym = expr->data.index_access.base->data.identifier.resolved_symbol;
+                int ridx = (int)expr->data.index_access.index->data.identifier.resolved_symbol->allocated_reg;
+                elem_size = base_type->data.slice.element_type->size_bytes;
+                emit_fp_load_word(emitter, 4, AIX_LOCAL_BASE_OFFSET + bsym->stack_offset);
+                if (elem_size == 1U) {
+                    fprintf(emitter->output, "    add 3, 4, %d\n", ridx);
+                } else if (elem_size == 2U) {
+                    fprintf(emitter->output, "    rlwinm 3, %d, 1, 0, 30\n", ridx);
+                    fprintf(emitter->output, "    add 3, 4, 3\n");
+                } else if (elem_size == 4U) {
+                    fprintf(emitter->output, "    rlwinm 3, %d, 2, 0, 29\n", ridx);
+                    fprintf(emitter->output, "    add 3, 4, 3\n");
+                } else if (elem_size == 8U) {
+                    fprintf(emitter->output, "    rlwinm 3, %d, 3, 0, 28\n", ridx);
+                    fprintf(emitter->output, "    add 3, 4, 3\n");
+                } else {
+                    emit_load_immediate(emitter, 3, (int32_t_c89)elem_size);
+                    fprintf(emitter->output, "    mullw 3, %d, 3\n", ridx);
+                    fprintf(emitter->output, "    add 3, 4, 3\n");
+                }
+                break;
+            }
+
             if (base_type != NULL && (base_type->kind == SEM_TYPE_ARRAY || base_type->kind == SEM_TYPE_VECTOR)) {
                 elem_size = base_type->data.array.element_type->size_bytes;
                 emit_lvalue_address(emitter, expr->data.index_access.base);
                 emit_push_r3(emitter);
-                emit_load_immediate(emitter, 3, (int32_t_c89)base_type->data.array.length);
-                len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
-                emit_push_r3(emitter);
-                has_bounds = BOOL_TRUE;
+                if (!emitter->strip_safety_checks) {
+                    emit_load_immediate(emitter, 3, (int32_t_c89)base_type->data.array.length);
+                    len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+                    emit_push_r3(emitter);
+                    has_bounds = BOOL_TRUE;
+                }
             } else if (base_type != NULL && base_type->kind == SEM_TYPE_POINTER) {
                 elem_size = base_type->data.pointer.element_type->size_bytes;
                 emit_expression(emitter, expr->data.index_access.base);
@@ -624,23 +659,23 @@ static void emit_lvalue_address(PowerPcEmitter *emitter, Expression *expr) {
                 elem_size = base_type->data.slice.element_type->size_bytes;
                 emit_expression(emitter, expr->data.index_access.base);
                 emit_push_r3(emitter);
-                len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
-                emit_push_reg(emitter, 4);
-                has_bounds = BOOL_TRUE;
+                if (!emitter->strip_safety_checks) {
+                    len_slot = emitter->temp_base_offset + emitter->temp_depth * 4;
+                    emit_push_reg(emitter, 4);
+                    has_bounds = BOOL_TRUE;
+                }
             } else {
                 emit_load_immediate(emitter, 3, 0);
                 emit_push_r3(emitter);
             }
             emit_expression(emitter, expr->data.index_access.index);
-            if (has_bounds && !emitter->strip_safety_checks) {
+            if (has_bounds) {
                 uint32_t_c89 lbl_ok = allocate_label(emitter);
                 emit_fp_load_word(emitter, 4, len_slot);
                 fprintf(emitter->output, "    cmplw 0, 3, 4\n");
                 fprintf(emitter->output, "    blt L_%lu\n", (unsigned long)lbl_ok);
                 fprintf(emitter->output, "    tw 31, 0, 0\n");
                 fprintf(emitter->output, "L_%lu:\n", (unsigned long)lbl_ok);
-                emitter->temp_depth -= 1;
-            } else if (has_bounds) {
                 emitter->temp_depth -= 1;
             }
             if (elem_size != 1U) {
@@ -1299,15 +1334,36 @@ static void emit_binary_64(PowerPcEmitter *emitter, Expression *expr) {
     }
 }
 
+static int expr_allocated_fpr(const Expression *expr) {
+    if (expr != NULL && expr->kind == EXPR_IDENTIFIER &&
+        expr->data.identifier.resolved_symbol != NULL &&
+        expr->data.identifier.resolved_symbol->allocated_fpr >= 14) {
+        return (int)expr->data.identifier.resolved_symbol->allocated_fpr;
+    }
+    return 0;
+}
+
 static void emit_binary_float(PowerPcEmitter *emitter, Expression *expr) {
     BinaryOperator op = expr->data.binary.op;
     bool_c89 is_single = type_is_f32(expr->data.binary.left->resolved_type);
+    int fl = expr_allocated_fpr(expr->data.binary.left);
+    int fr = expr_allocated_fpr(expr->data.binary.right);
 
     /* PowerPC 604e Fused Multiply-Add: (a * b) +/- c -> fmadd/fmsub */
     if ((op == BINARY_ADD || op == BINARY_SUBTRACT) &&
         expr->data.binary.left->kind == EXPR_BINARY &&
         expr->data.binary.left->data.binary.op == BINARY_MULTIPLY &&
         type_is_float(expr->data.binary.left->resolved_type)) {
+        int fa = expr_allocated_fpr(expr->data.binary.left->data.binary.left);
+        int fb = expr_allocated_fpr(expr->data.binary.left->data.binary.right);
+        int fc = fr;
+        if (fa >= 14 && fb >= 14 && fc >= 14) {
+            fprintf(emitter->output, "    %s 1, %d, %d, %d\n",
+                    (op == BINARY_ADD) ? (is_single ? "fmadds" : "fmadd")
+                                       : (is_single ? "fmsubs" : "fmsub"),
+                    fa, fb, fc);
+            return;
+        }
         emit_expression(emitter, expr->data.binary.left->data.binary.left);
         emit_push_f1(emitter);
         emit_expression(emitter, expr->data.binary.left->data.binary.right);
@@ -1324,17 +1380,26 @@ static void emit_binary_float(PowerPcEmitter *emitter, Expression *expr) {
         return;
     }
 
-    emit_expression(emitter, expr->data.binary.left);
-    emit_push_f1(emitter);
-    emit_expression(emitter, expr->data.binary.right);
-    fprintf(emitter->output, "    fmr 2, 1\n");
-    emit_pop_fp_into(emitter, 1);
+    if (fl >= 14 && fr >= 14) {
+        /* Direct FPR-to-FPR op: zero temp-stack spills */
+    } else if (fr >= 14) {
+        emit_expression(emitter, expr->data.binary.left);
+        fl = 1;
+    } else {
+        emit_expression(emitter, expr->data.binary.left);
+        emit_push_f1(emitter);
+        emit_expression(emitter, expr->data.binary.right);
+        fprintf(emitter->output, "    fmr 2, 1\n");
+        emit_pop_fp_into(emitter, 1);
+        fl = 1;
+        fr = 2;
+    }
 
     switch (op) {
-        case BINARY_ADD:      fprintf(emitter->output, "    %s 1, 1, 2\n", is_single ? "fadds" : "fadd"); break;
-        case BINARY_SUBTRACT: fprintf(emitter->output, "    %s 1, 1, 2\n", is_single ? "fsubs" : "fsub"); break;
-        case BINARY_MULTIPLY: fprintf(emitter->output, "    %s 1, 1, 2\n", is_single ? "fmuls" : "fmul"); break;
-        case BINARY_DIVIDE:   fprintf(emitter->output, "    %s 1, 1, 2\n", is_single ? "fdivs" : "fdiv"); break;
+        case BINARY_ADD:      fprintf(emitter->output, "    %s 1, %d, %d\n", is_single ? "fadds" : "fadd", fl, fr); break;
+        case BINARY_SUBTRACT: fprintf(emitter->output, "    %s 1, %d, %d\n", is_single ? "fsubs" : "fsub", fl, fr); break;
+        case BINARY_MULTIPLY: fprintf(emitter->output, "    %s 1, %d, %d\n", is_single ? "fmuls" : "fmul", fl, fr); break;
+        case BINARY_DIVIDE:   fprintf(emitter->output, "    %s 1, %d, %d\n", is_single ? "fdivs" : "fdiv", fl, fr); break;
         case BINARY_EQUAL:
         case BINARY_NOT_EQUAL:
         case BINARY_LESS:
@@ -1349,7 +1414,7 @@ static void emit_binary_float(PowerPcEmitter *emitter, Expression *expr) {
             else if (op == BINARY_LESS_EQUAL) br = "ble";
             else if (op == BINARY_GREATER) br = "bgt";
             else br = "bge";
-            fprintf(emitter->output, "    fcmpu 0, 1, 2\n");
+            fprintf(emitter->output, "    fcmpu 0, %d, %d\n", fl, fr);
             fprintf(emitter->output, "    li 3, 1\n");
             fprintf(emitter->output, "    %s L_%lu\n", br, (unsigned long)lbl_done);
             fprintf(emitter->output, "    li 3, 0\n");
@@ -2690,8 +2755,19 @@ static void emit_expression(PowerPcEmitter *emitter, Expression *expr) {
             }
             if (expr->data.field_access.base->resolved_type != NULL &&
                 expr->data.field_access.base->resolved_type->kind == SEM_TYPE_SLICE) {
+                bool_c89 want_len = string_slice_equals_cstr(expr->data.field_access.field_name, "len");
+                if (expr->data.field_access.base->kind == EXPR_IDENTIFIER &&
+                    expr->data.field_access.base->data.identifier.resolved_symbol != NULL &&
+                    (expr->data.field_access.base->data.identifier.resolved_symbol->kind == SYMBOL_LOCAL_VARIABLE ||
+                     expr->data.field_access.base->data.identifier.resolved_symbol->kind == SYMBOL_PARAMETER)) {
+                    int32_t_c89 off = AIX_LOCAL_BASE_OFFSET +
+                                      expr->data.field_access.base->data.identifier.resolved_symbol->stack_offset +
+                                      (want_len ? 4 : 0);
+                    emit_fp_load_word(emitter, 3, off);
+                    break;
+                }
                 emit_expression(emitter, expr->data.field_access.base);
-                if (string_slice_equals_cstr(expr->data.field_access.field_name, "len")) {
+                if (want_len) {
                     fprintf(emitter->output, "    mr 3, 4\n");
                 }
                 break;
@@ -3831,6 +3907,141 @@ static void assign_regalloc_locals_stmt(Statement *stmt, int *num_alloc_regs, in
     }
 }
 
+static bool_c89 fn_may_call_stmt(Statement *stmt);
+
+static bool_c89 type_needs_helper_bl(const SemanticType *t) {
+    if (t == NULL) return BOOL_FALSE;
+    return (type_is_f16(t) || type_is_f80(t) || type_is_f128(t) || type_is_128_int(t)) ? BOOL_TRUE : BOOL_FALSE;
+}
+
+static bool_c89 fn_may_call_expr(Expression *expr) {
+    if (expr == NULL) return BOOL_FALSE;
+    if (type_needs_helper_bl(expr->resolved_type)) return BOOL_TRUE;
+    switch (expr->kind) {
+        case EXPR_CALL:
+        case EXPR_INLINE_ASM:
+            return BOOL_TRUE;
+        case EXPR_UNARY:
+        case EXPR_COMPTIME:
+            return fn_may_call_expr(expr->data.unary.operand);
+        case EXPR_BINARY:
+            return (fn_may_call_expr(expr->data.binary.left) || fn_may_call_expr(expr->data.binary.right))
+                       ? BOOL_TRUE : BOOL_FALSE;
+        case EXPR_BUILTIN_CALL: {
+            ExpressionListItem *arg;
+            for (arg = expr->data.builtin_call.first_arg; arg != NULL; arg = arg->next) {
+                if (fn_may_call_expr(arg->expression)) return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
+        case EXPR_INDEX:
+            return (fn_may_call_expr(expr->data.index_access.base) || fn_may_call_expr(expr->data.index_access.index))
+                       ? BOOL_TRUE : BOOL_FALSE;
+        case EXPR_SLICE:
+            return (fn_may_call_expr(expr->data.slice_expr.base) ||
+                    fn_may_call_expr(expr->data.slice_expr.start_expr) ||
+                    fn_may_call_expr(expr->data.slice_expr.end_expr)) ? BOOL_TRUE : BOOL_FALSE;
+        case EXPR_FIELD_ACCESS:
+            return fn_may_call_expr(expr->data.field_access.base);
+        case EXPR_DEREFERENCE:
+            return fn_may_call_expr(expr->data.dereference.operand);
+        case EXPR_UNWRAP_OPTIONAL:
+            return fn_may_call_expr(expr->data.unwrap_optional.operand);
+        case EXPR_ORELSE:
+            return (fn_may_call_expr(expr->data.orelse_expr.left) ||
+                    fn_may_call_expr(expr->data.orelse_expr.right) ||
+                    fn_may_call_stmt(expr->data.orelse_expr.fallback_stmt)) ? BOOL_TRUE : BOOL_FALSE;
+        case EXPR_TRY:
+            return fn_may_call_expr(expr->data.try_expr.operand);
+        case EXPR_CATCH:
+            return (fn_may_call_expr(expr->data.catch_expr.left) ||
+                    fn_may_call_expr(expr->data.catch_expr.fallback_expr) ||
+                    fn_may_call_stmt(expr->data.catch_expr.fallback_stmt)) ? BOOL_TRUE : BOOL_FALSE;
+        case EXPR_IF:
+            return (fn_may_call_expr(expr->data.if_expr.condition) ||
+                    fn_may_call_expr(expr->data.if_expr.then_expr) ||
+                    fn_may_call_expr(expr->data.if_expr.else_expr)) ? BOOL_TRUE : BOOL_FALSE;
+        case EXPR_SWITCH: {
+            SwitchProng *p;
+            if (fn_may_call_expr(expr->data.switch_expr.subject)) return BOOL_TRUE;
+            for (p = expr->data.switch_expr.first_prong; p != NULL; p = p->next) {
+                if (fn_may_call_expr(p->result_expr) || fn_may_call_stmt(p->result_stmt)) return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
+        case EXPR_LABELED_BLOCK:
+            return fn_may_call_stmt(expr->data.labeled_block.body);
+        case EXPR_STRUCT_INITIALIZER: {
+            FieldInitializer *fi;
+            for (fi = expr->data.struct_init.first_field; fi != NULL; fi = fi->next) {
+                if (fn_may_call_expr(fi->value)) return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
+        case EXPR_ARRAY_INITIALIZER: {
+            ExpressionListItem *item;
+            for (item = expr->data.array_init.first_elem; item != NULL; item = item->next) {
+                if (fn_may_call_expr(item->expression)) return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
+        default:
+            return BOOL_FALSE;
+    }
+}
+
+static bool_c89 fn_may_call_stmt(Statement *stmt) {
+    if (stmt == NULL) return BOOL_FALSE;
+    switch (stmt->kind) {
+        case STMT_BLOCK: {
+            Statement *s;
+            for (s = stmt->data.block.first_stmt; s != NULL; s = s->next) {
+                if (fn_may_call_stmt(s)) return BOOL_TRUE;
+            }
+            return BOOL_FALSE;
+        }
+        case STMT_VARIABLE_DECL:
+            if (stmt->data.var_decl.resolved_symbol != NULL &&
+                type_needs_helper_bl(stmt->data.var_decl.resolved_symbol->type)) {
+                return BOOL_TRUE;
+            }
+            return fn_may_call_expr(stmt->data.var_decl.initializer);
+        case STMT_ASSIGNMENT:
+            return (fn_may_call_expr(stmt->data.assignment.target) ||
+                    fn_may_call_expr(stmt->data.assignment.value)) ? BOOL_TRUE : BOOL_FALSE;
+        case STMT_EXPRESSION:
+            return fn_may_call_expr(stmt->data.expr_stmt.expression);
+        case STMT_IF:
+            return (fn_may_call_expr(stmt->data.if_stmt.condition) ||
+                    fn_may_call_stmt(stmt->data.if_stmt.then_branch) ||
+                    fn_may_call_stmt(stmt->data.if_stmt.else_branch)) ? BOOL_TRUE : BOOL_FALSE;
+        case STMT_WHILE:
+            if (stmt->data.while_stmt.unrolled_block != NULL) {
+                return fn_may_call_stmt(stmt->data.while_stmt.unrolled_block);
+            }
+            return (fn_may_call_expr(stmt->data.while_stmt.condition) ||
+                    fn_may_call_stmt(stmt->data.while_stmt.continue_stmt) ||
+                    fn_may_call_stmt(stmt->data.while_stmt.body)) ? BOOL_TRUE : BOOL_FALSE;
+        case STMT_FOR:
+            if (stmt->data.for_stmt.unrolled_block != NULL) {
+                return fn_may_call_stmt(stmt->data.for_stmt.unrolled_block);
+            }
+            return (fn_may_call_expr(stmt->data.for_stmt.iterable) ||
+                    fn_may_call_expr(stmt->data.for_stmt.range_end) ||
+                    fn_may_call_expr(stmt->data.for_stmt.index_start) ||
+                    fn_may_call_stmt(stmt->data.for_stmt.body)) ? BOOL_TRUE : BOOL_FALSE;
+        case STMT_RETURN:
+            return fn_may_call_expr(stmt->data.return_stmt.value);
+        case STMT_BREAK:
+            return fn_may_call_expr(stmt->data.break_stmt.value);
+        case STMT_DEFER:
+        case STMT_ERRDEFER:
+            return fn_may_call_stmt(stmt->data.defer_stmt.deferred_stmt);
+        default:
+            return BOOL_FALSE;
+    }
+}
+
 /* --------------------------------------------------------------------------
  * Function and translation unit emission
  * -------------------------------------------------------------------------- */
@@ -3839,6 +4050,7 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     ParameterDecl *param;
     int32_t_c89 total_frame;
     bool_c89 export_symbol;
+    bool_c89 is_leaf = BOOL_FALSE;
     int num_alloc_regs = 0;
     int num_alloc_fprs = 0;
     int fpr_save_base = 0;
@@ -3850,6 +4062,14 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     }
 
     if (emitter->enable_regalloc) {
+        is_leaf = (!fn_may_call_stmt(decl->data.function.body) &&
+                   !type_needs_helper_bl(decl->resolved_symbol->type->data.function.return_type))
+                      ? BOOL_TRUE : BOOL_FALSE;
+        for (param = decl->data.function.first_param; param != NULL; param = param->next) {
+            if (param->resolved_symbol != NULL && type_needs_helper_bl(param->resolved_symbol->type)) {
+                is_leaf = BOOL_FALSE;
+            }
+        }
         mark_addr_taken_stmt(decl->data.function.body);
         for (param = decl->data.function.first_param; param != NULL; param = param->next) {
             if (num_alloc_regs < 17 && sym_is_regalloc_eligible(param->resolved_symbol)) {
@@ -3901,8 +4121,10 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
     fprintf(emitter->output, "    .align 2\n");
     fprintf(emitter->output, ".%.*s:\n", (int)ename.length, ename.data);
 
-    fprintf(emitter->output, "    mflr 0\n");
-    fprintf(emitter->output, "    stw 0, 8(1)\n");
+    if (!is_leaf) {
+        fprintf(emitter->output, "    mflr 0\n");
+        fprintf(emitter->output, "    stw 0, 8(1)\n");
+    }
     fprintf(emitter->output, "    stw 31, -4(1)\n");
     for (reg_i = 0; reg_i < num_alloc_regs; reg_i += 1) {
         fprintf(emitter->output, "    stw %d, %d(1)\n", 14 + reg_i, -8 - (reg_i * 4));
@@ -4025,7 +4247,9 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
         emit_load_immediate(emitter, 12, total_frame);
         fprintf(emitter->output, "    add 1, 1, 12\n");
     }
-    fprintf(emitter->output, "    lwz 0, 8(1)\n");
+    if (!is_leaf) {
+        fprintf(emitter->output, "    lwz 0, 8(1)\n");
+    }
     for (reg_i = 0; reg_i < num_alloc_regs; reg_i += 1) {
         fprintf(emitter->output, "    lwz %d, %d(1)\n", 14 + reg_i, -8 - (reg_i * 4));
     }
@@ -4033,7 +4257,9 @@ static void emit_function(PowerPcEmitter *emitter, Declaration *decl) {
         fprintf(emitter->output, "    lfd %d, %d(1)\n", 14 + reg_i, fpr_save_base - (reg_i * 8));
     }
     fprintf(emitter->output, "    lwz 31, -4(1)\n");
-    fprintf(emitter->output, "    mtlr 0\n");
+    if (!is_leaf) {
+        fprintf(emitter->output, "    mtlr 0\n");
+    }
     fprintf(emitter->output, "    blr\n\n");
 }
 
