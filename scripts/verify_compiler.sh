@@ -291,6 +291,40 @@ else
     FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
 fi
 
+if "$COMPILER" build-exe -OReleaseFast -o "$OUT_DIR/ppc604e_opt_fast" tests/test_ppc604e_opt.zig; then
+    set +e
+    "$OUT_DIR/ppc604e_opt_fast"
+    p604_rc=$?
+    set -e
+    if [ "$p604_rc" -eq 99 ]; then
+        echo "PASS: ppc604e_opt_release_fast (exit 99)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: ppc604e_opt_release_fast (expected 99, got $p604_rc)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+else
+    echo "FAIL: ppc604e_opt_release_fast (build failed)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
+if "$COMPILER" build-exe -OReleaseSafe -o "$OUT_DIR/ppc604e_opt_safe" tests/test_ppc604e_opt.zig; then
+    set +e
+    "$OUT_DIR/ppc604e_opt_safe"
+    p604s_rc=$?
+    set -e
+    if [ "$p604s_rc" -eq 99 ]; then
+        echo "PASS: ppc604e_opt_release_safe (exit 99)"
+        PASS_COUNT=`expr "$PASS_COUNT" + 1`
+    else
+        echo "FAIL: ppc604e_opt_release_safe (expected 99, got $p604s_rc)"
+        FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+    fi
+else
+    echo "FAIL: ppc604e_opt_release_safe (build failed)"
+    FAIL_COUNT=`expr "$FAIL_COUNT" + 1`
+fi
+
 echo "Verification summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1

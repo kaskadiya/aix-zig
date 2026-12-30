@@ -203,6 +203,18 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
+        /* Redundant round-trip copy: mr rX, 3; mr 3, rX -> mr rX, 3 */
+        {
+            int dst1, src1, dst2, src2;
+            if (parse_mr(lines[i].text, &dst1, &src1) &&
+                parse_mr(lines[i1].text, &dst2, &src2) &&
+                dst1 == src2 && src1 == dst2) {
+                lines[i1].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
+        }
+
         /* Store followed immediately by identical load of same register & slot:
          * keep the store (slot may be read again later) and drop the redundant load. */
         if (parse_stw_r3_fp(lines[i].text, &off1) &&
@@ -323,6 +335,22 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
                 changed = BOOL_TRUE;
                 continue;
             }
+            /* PowerPC 604e: divwu by power of 2 (20 cycles -> 1 cycle rlwinm) */
+            if (strcmp(lines[i1].text, "    divwu 3, 3, 4") == 0) {
+                int sh = power_of_two_shift(imm);
+                if (imm == 1L) {
+                    lines[i].deleted = BOOL_TRUE;
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+                if (sh > 0) {
+                    sprintf(lines[i].text, "    rlwinm 3, 3, %d, %d, 31", 32 - sh, sh);
+                    lines[i1].deleted = BOOL_TRUE;
+                    changed = BOOL_TRUE;
+                    continue;
+                }
+            }
         }
 
         i2 = next_live(lines, count, i1 + 1U);
@@ -372,10 +400,34 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
+        /* PowerPC 604e: unsigned remainder by power of 2 (25 cycles -> 1 cycle andi.) */
+        if (parse_li_reg(lines[i].text, &r1, &imm) && r1 == 4 &&
+            strcmp(lines[i1].text, "    divwu 5, 3, 4") == 0 &&
+            strcmp(lines[i2].text, "    mullw 5, 5, 4") == 0 &&
+            strcmp(lines[i3].text, "    subf 3, 5, 3") == 0) {
+            int sh = power_of_two_shift(imm);
+            if (sh > 0 && imm <= 65536L) {
+                sprintf(lines[i].text, "    andi. 3, 3, %ld", imm - 1L);
+                lines[i1].deleted = BOOL_TRUE;
+                lines[i2].deleted = BOOL_TRUE;
+                lines[i3].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
+        }
+
         /* Temp-stack push/pop folding (4 instructions -> 1 instruction) */
         if (parse_stw_r3_fp(lines[i].text, &off1) && off1 >= temp_base &&
             parse_mr(lines[i2].text, &r1, &r2) && r1 == 4 && r2 == 3 &&
             parse_lwz_r3_fp(lines[i3].text, &off2) && off1 == off2) {
+            if (parse_mr(lines[i1].text, &r1, &r2) && r1 == 3 && r2 >= 14) {
+                sprintf(lines[i].text, "    mr 4, %d", r2);
+                lines[i1].deleted = BOOL_TRUE;
+                lines[i2].deleted = BOOL_TRUE;
+                lines[i3].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
             if (parse_li_reg(lines[i1].text, &r1, &imm) && r1 == 3) {
                 sprintf(lines[i].text, "    li 4, %ld", imm);
                 lines[i1].deleted = BOOL_TRUE;
@@ -415,11 +467,38 @@ static bool_c89 run_peephole_pass(AsmLine *lines, size_t count) {
             continue;
         }
 
+        /* Remove provably-non-zero divide-by-zero trap: li 4, NZ; cmpwi 0, 4, 0; bne L; tw 31, 0, 0; L: */
+        {
+            unsigned long lbl_div_ok = 0UL;
+            if (parse_li_reg(lines[i].text, &r1, &imm) && r1 == 4 && imm != 0L &&
+                strcmp(lines[i1].text, "    cmpwi 0, 4, 0") == 0 &&
+                parse_cond_branch(lines[i2].text, br_op1, &lbl1) && strcmp(br_op1, "bne") == 0 &&
+                strcmp(lines[i3].text, "    tw 31, 0, 0") == 0 &&
+                parse_label_def(lines[i4].text, &lbl_div_ok) && lbl1 == lbl_div_ok &&
+                count_label_references(lines, count, lbl1) == 1U) {
+                lines[i1].deleted = BOOL_TRUE;
+                lines[i2].deleted = BOOL_TRUE;
+                lines[i3].deleted = BOOL_TRUE;
+                lines[i4].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
+        }
+
         /* 2-argument call temp push/pop folding (5 instructions -> 1 instruction) */
         if (parse_stw_r3_fp(lines[i].text, &off1) && off1 >= temp_base &&
             parse_stw_r3_fp(lines[i2].text, &off2) && off2 >= temp_base && off1 != off2 &&
             parse_lwz_r3_fp(lines[i3].text, &off3) && off3 == off1 &&
             parse_lwz_r4_fp(lines[i4].text, &off4) && off4 == off2) {
+            if (parse_mr(lines[i1].text, &r1, &r2) && r1 == 3 && r2 >= 14) {
+                sprintf(lines[i].text, "    mr 4, %d", r2);
+                lines[i1].deleted = BOOL_TRUE;
+                lines[i2].deleted = BOOL_TRUE;
+                lines[i3].deleted = BOOL_TRUE;
+                lines[i4].deleted = BOOL_TRUE;
+                changed = BOOL_TRUE;
+                continue;
+            }
             if (parse_li_reg(lines[i1].text, &r1, &imm) && r1 == 3) {
                 sprintf(lines[i].text, "    li 4, %ld", imm);
                 lines[i1].deleted = BOOL_TRUE;

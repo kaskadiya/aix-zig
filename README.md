@@ -2,7 +2,7 @@
 
 A native Zig 0.17.1 compiler (`zig_compiler`) and standard library (`lib/std`) for IBM AIX 4.3 on 32-bit big-endian PowerPC 604.
 
-The compiler is written in strict ANSI C89 so it builds directly on AIX 4.3 with IBM XL C (`xlc -qlanglvl=ansi -g`). It emits AIX 32-bit PowerPC assembly (`.s`) and invokes the native AIX toolchain (`as -mppc`, `ar`, and `ld /lib/crt0.o ... -lc`) to produce XCOFF executables, object files, and static archives.
+The compiler is written in strict ANSI C89 so it builds directly on AIX 4.3 with IBM XL C (`xlc -qlanglvl=ansi -g`). It emits AIX 32-bit PowerPC 604/604e assembly (`.s`) and invokes the native AIX toolchain (`as -m604`, `ar`, and `ld /lib/crt0.o ... -lc`) to produce XCOFF executables, object files, and static archives.
 
 ## Building
 
@@ -49,7 +49,7 @@ Common options:
 
 ## Verification
 
-Run the 60-test suite natively on AIX 4.3:
+Run the 62-test suite natively on AIX 4.3:
 
 ```sh
 sh scripts/verify_compiler.sh
@@ -64,7 +64,7 @@ sh scripts/verify_compiler.sh
 - **Arithmetic and operators**: Standard arithmetic, wrapping (`+%`, `-%`, `*%`, `<<%`), saturating (`+|`, `-|`, `*|`, `<<|`), bitwise and shift operators, multiline string literals (`\\...`), compile-time `++` string concatenation, and `@"..."` escaped identifiers.
 - **Comptime and generics**: Generic functions and generic type constructors (`comptime T: type`, `anytype`), cached monomorphization, `comptime` blocks and `comptime var`, bounded `comptime` AST interpreter (integers, pointers, slices, strings, arrays, structs, `for`/`while` loops, and materialization into runtime values), `inline for`, `inline while`, and compile-time `if` branch pruning.
 - **Builtins**: `@import` (multi-file relative paths and `@import("std")`), `@embedFile`, `@This`, `@TypeOf`, `@typeInfo`, `@Type`, `@typeName`, `@field`, `@hasDecl` (`pub`-only per 0.17), `@hasField`, `@sizeOf`, `@alignOf`, `@bitSizeOf`, `@offsetOf`, `@compileError`, `@splat`, `@reduce`, `@Vector`, `@as`, `@intCast`, `@truncate`, `@bitCast`, `@ptrCast`, `@alignCast`, `@intFromPtr`, `@ptrFromInt`, `@floatFromInt`, `@intFromFloat`, `@backingInt`, `@fromBackingInt`, `@divTrunc`, `@divFloor`, `@divCeil`, `@divExact`, `@mod`, `@rem`, `@shlExact`, `@shrExact`, `@clz`, `@ctz`, `@popCount`, `@byteSwap`, `@abs`, `@min`, `@max`.
-- **AIX 4.3 / PowerPC 604**: Inline PowerPC `asm [volatile] (...)` with `%[name]` register substitution, C ABI interop (`extern "c"`, `export`), AIX XCOFF function descriptors (`[DS]` / TOC), `sret` by-value struct/union/array returns, stack arguments past 8 registers, debug runtime safety traps (`tw 31, 0, 0`), and a multi-pass PowerPC 604 peephole optimizer (`-OReleaseSafe` / `-OReleaseFast` / `-OReleaseSmall`, folding temp-stack spills, compound local assignments, immediate ALU/shift/multiply strength reductions, and comparison/branch sequences).
+- **AIX 4.3 / PowerPC 604e**: Targets `.machine "604"` (`as -m604`), inline PowerPC `asm [volatile] (...)` with `%[name]` register substitution, C ABI interop (`extern "c"`, `export`), AIX XCOFF function descriptors (`[DS]` / TOC), `sret` by-value struct/union/array returns, stack arguments past 8 registers, dead-function elimination for imported modules, debug runtime safety traps (`tw 31, 0, 0`), and a PowerPC 604e optimizing backend (`-OReleaseSafe` / `-OReleaseFast` / `-OReleaseSmall`): callee-saved GPR allocation (`r20`–`r30`) for non-address-taken 32-bit locals and parameters, FMA fusion (`fmadd`/`fmadds`/`fmsub`/`fmsubs`), branchless `fsel` for float `@min`/`@max`, `stfiwx` for `@intFromFloat`, auto-update `lwzu`/`stwu`/`stbu` `bdnz` loops, unsigned power-of-2 `divwu`/remainder strength reduction (`rlwinm`/`andi.`), and multi-pass peephole folding.
 - **Zig 0.17.1 removals enforced**: Rejects `i0`, `void{}`, `**`, `errdefer |err|`, `@intFromEnum`, `@enumFromInt`, `@cImport`, and pointers inside `packed struct`.
 - **Diagnostics**: Reports `file:line:col` with the offending source line and caret (`^`).
 
@@ -93,7 +93,7 @@ All modules are written in Zig 0.17.1 and re-exported from `lib/std.zig`:
 ## Unsupported
 
 - Package manager (`build.zig.zon`).
-- Global graph-coloring register allocator and SSA mid-end IR (optimization is currently a multi-pass PowerPC 604 peephole optimizer plus safety-check stripping in `ReleaseFast`/`ReleaseSmall`).
+- Global graph-coloring register allocator and SSA mid-end IR (optimization currently uses intra-function callee-saved GPR allocation for 32-bit locals/parameters, 604e instruction selection, multi-pass peephole optimization, and safety-check stripping in `ReleaseFast`/`ReleaseSmall`).
 - `async`/`await`/`anyframe` coroutines.
 - C header translation (`@cImport` was removed in Zig 0.17; declare C symbols with `extern "c"`).
 - Cross-compilation to architectures or operating systems other than 32-bit PowerPC AIX 4.3.

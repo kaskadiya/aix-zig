@@ -58,6 +58,7 @@ typedef struct PowerPcEmitter {
     bool_c89 uses_f128_helpers;
     bool_c89 emit_test_runner;
     bool_c89 strip_safety_checks;
+    bool_c89 enable_regalloc;
 
     StringPoolEntry *first_string;
     StringPoolEntry *last_string;

@@ -191,7 +191,7 @@ static int invoke_aix_assembler(const char *asm_path, const char *obj_path) {
         fprintf(stderr, "zig_compiler: assembler command too long\n");
         return 1;
     }
-    sprintf(command, "as -mppc -o %s %s", obj_path, asm_path);
+    sprintf(command, "as -m604 -o %s %s", obj_path, asm_path);
     status = system(command);
     if (status != 0) {
         fprintf(stderr, "zig_compiler: AIX assembler failed (status %d)\n", status);
@@ -524,6 +524,7 @@ int main(int argc, char **argv) {
     powerpc_emitter_initialize(&emitter, asm_file, &arena, &diagnostics);
     emitter.emit_test_runner = emit_test_runner;
     emitter.strip_safety_checks = strip_safety_checks;
+    emitter.enable_regalloc = enable_optimizer;
     powerpc_emitter_emit_unit(&emitter, unit);
     fclose(asm_file);
 
